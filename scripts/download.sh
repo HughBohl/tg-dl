@@ -19,7 +19,7 @@ as_u() { sudo -u "$U" env -i HOME=/home/$U PATH=/usr/bin:/bin LANG=C.UTF-8 LC_AL
 ACCESS_RE='CHANNEL_PRIVATE|CHANNEL_INVALID|PEER_ID_INVALID|USER_NOT_PARTICIPANT|CHAT_FORBIDDEN|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|failed to get result from|input peer'
 AUTH_RE='AUTH_KEY_UNREGISTERED|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|not authorized'
 GROUP="${GROUP:-false}"        # true = tin nhắn có nhiều link -> luôn là album
-CUSTOM="${FOLDER:-}"           # thư mục tuỳ chọn (từ /cd); rỗng = tự chia
+CUSTOM="$(nfc "${FOLDER:-}")"  # thư mục tuỳ chọn (từ /cd), chuẩn hóa NFC; rỗng = tự chia
 
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
 lasterr() { grep -E -i 'error|failed|rpc' "$1" | tail -1 | sed -E 's/[[:cntrl:]]//g' | cut -c1-200; }
@@ -50,14 +50,16 @@ ${bar} ${overall}%"
   if [[ "$ph" == "download" ]]; then
     out+="
 🔗 Link ${LINK_I}/${LINK_N} · ${FILES_DONE} file đã tải"
-    [[ -n "$CUR_NAME" ]] && out+="
-📄 ${CUR_NAME:0:70}$( (( CUR_PCT > 0 )) && echo " (${CUR_PCT}%)" )"
+    local pcttxt=""
+    if (( CUR_PCT > 0 )); then pcttxt=" (${CUR_PCT}%)"; fi
+    if [[ -n "$CUR_NAME" ]]; then out+="
+📄 ${CUR_NAME:0:70}${pcttxt}"; fi
   elif [[ "$ph" == "upload" ]]; then
     out+="
 📤 ${UP_DONE}/${UP_TOTAL} file lên ${DEST_TXT}"
   fi
-  (( FAILS > 0 )) && out+="
-⚠️ ${FAILS} link lỗi"
+  if (( FAILS > 0 )); then out+="
+⚠️ ${FAILS} link lỗi"; fi
   printf '%s' "$out"
 }
 push() { st_push "$(render)" "${1:-}"; }
@@ -234,12 +236,13 @@ if (( CANCELED )); then
   : > "$TMP/notified"; exit 0
 fi
 
+othtxt=""; if (( oth > 0 )); then othtxt=", ${oth} khác"; fi
 summary="🏁 Job ${JOB_ID} xong
 📁 ${DEST_TXT} (${KIND})${FURL:+
 🔗 ${FURL}}
-✅ ${up_ok}/${total_files} file · $(human "$bytes") (${img} ảnh, ${vid} video$( (( oth > 0 )) && echo ", ${oth} khác"))"
+✅ ${up_ok}/${total_files} file · $(human "$bytes") (${img} ảnh, ${vid} video${othtxt})"
 fails=$(( bad + up_bad ))
-(( fails > 0 )) && summary+=$'\n'"⚠️ ${fails} lỗi:$(fails_text)"
+if (( fails > 0 )); then summary+=$'\n'"⚠️ ${fails} lỗi:$(fails_text)"; fi
 st_final "$summary"
 : > "$TMP/notified"
 echo "done upload_ok=$up_ok upload_bad=$up_bad link_bad=$bad"

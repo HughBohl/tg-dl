@@ -14,7 +14,7 @@ if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:';
   TG "⚠️ Chưa cấu hình Drive (secret RCLONE_CONF)."; touch "$TMP/notified"; exit 1
 fi
 RCL=(rclone --config "$RC" --retries 2 --timeout 2m --contimeout 30s)
-REL=(); [[ -n "${DPATH:-}" ]] && IFS=/ read -r -a REL <<<"$DPATH"
+REL=(); if [[ -n "${DPATH:-}" ]]; then IFS=/ read -r -a REL <<<"$(nfc "$DPATH")"; fi
 T="$(dpath "${REL[@]+"${REL[@]}"}")"
 S="$(dshow "${REL[@]+"${REL[@]}"}")"
 case "$OP" in

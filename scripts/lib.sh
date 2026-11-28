@@ -16,7 +16,7 @@ dpath() {
   local p x; p="$(droot)"
   for x in "$@"; do
     [[ -z "$x" ]] && continue
-    p="${p:+$p/}$(nfc "$x")"
+    p="${p:+$p/}$x"   # không chuẩn hóa ở đây: tên thật trên Drive (có thể là NFD) phải giữ nguyên
   done
   printf 'gdrive:%s' "$p"
 }
