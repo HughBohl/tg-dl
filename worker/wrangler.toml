@@ -1,0 +1,20 @@
+name = "tg-dl"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+GH_REPO = "HughBohl/tg-dl"
+GH_WORKFLOW = "download.yml"
+DAILY_LIMIT = "30"
+MAX_PER_MSG = "60"
+DEFAULT_FOLDER = ""
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "REPLACE_WITH_KV_ID"
+
+[triggers]
+crons = ["* * * * *"]
+
+# Secrets (KHÔNG ghi ở đây): wrangler secret put TG_BOT_TOKEN / OWNER_ID / GH_PAT

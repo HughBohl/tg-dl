@@ -1,0 +1,239 @@
+# tg-dl: tải media Telegram (tdl ghim cứng) rồi đẩy lên Google Drive (rclone ghim cứng).
+# Mọi action đều ghim theo commit SHA. Không có secret nào trong job build.
+name: tg-dl
+
+run-name: >-
+  ${{ github.event_name == 'repository_dispatch'
+      && format('{0} {1}', github.event.action, github.event.client_payload.job_id)
+      || format('{0} {1}', inputs.mode, inputs.job_id) }}
+
+on:
+  repository_dispatch:
+    types: [download, drive]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "download | drive | selftest (selftest = chỉ build + kiểm tra chặn mạng, không cần secret)"
+        type: choice
+        options: [selftest, download, drive]
+        default: selftest
+      links:
+        description: "JSON array hoặc các link cách nhau bởi dấu cách"
+        type: string
+        default: ""
+      account:
+        type: choice
+        options: [auto, sub, main]
+        default: auto
+      folder:
+        description: "Thư mục con dưới DRIVE_ROOT"
+        type: string
+        default: ""
+      op:
+        description: "Với mode=drive: ls | mkdir"
+        type: choice
+        options: [ls, mkdir]
+        default: ls
+      path:
+        description: "Với mode=drive: đường dẫn dưới DRIVE_ROOT"
+        type: string
+        default: ""
+      chat_id:
+        type: string
+        default: ""
+      job_id:
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  TDL_SHA: 9d7d49eef2bcb04da720c26e33598c49c68b9ddd
+  TDL_VERSION: 0.20.4
+  GO_VERSION: 1.25.14
+  RCLONE_VERSION: v1.76.0
+  RCLONE_SHA256: b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
+
+jobs:
+  prepare:
+    name: Kiểm tra đầu vào
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.p.outputs.mode }}
+      links: ${{ steps.p.outputs.links }}
+      count: ${{ steps.p.outputs.count }}
+      account: ${{ steps.p.outputs.account }}
+      folder: ${{ steps.p.outputs.folder }}
+      op: ${{ steps.p.outputs.op }}
+      path: ${{ steps.p.outputs.path }}
+      chat_id: ${{ steps.p.outputs.chat_id }}
+      job_id: ${{ steps.p.outputs.job_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: p
+        name: Parse + validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          INPUTS: ${{ toJSON(inputs) }}
+        run: bash scripts/prepare.sh
+
+  build:
+    name: Build tdl từ source (không secret)
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'download' || needs.prepare.outputs.mode == 'selftest'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/tdl
+          key: tdl-${{ env.TDL_SHA }}-go${{ env.GO_VERSION }}-linux-amd64-v1
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Build
+        run: bash scripts/build_tdl.sh
+      - name: Kiểm tra binary
+        run: |
+          set -euo pipefail
+          test -x out/tdl
+          sha256sum out/tdl
+          out/tdl version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tdl-bin
+          path: out/tdl
+          retention-days: 1
+          if-no-files-found: error
+
+  selftest:
+    name: Selftest sandbox mạng (không secret)
+    needs: [prepare, build]
+    if: needs.prepare.outputs.mode == 'selftest'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tdl-bin
+          path: bin
+      - run: bash scripts/install_rclone.sh
+      - run: bash scripts/sandbox.sh setup "$PWD/bin/tdl"
+      - run: bash scripts/sandbox.sh selftest
+      - if: always()
+        run: bash scripts/sandbox.sh teardown || true
+
+  download:
+    name: Tải + đẩy lên Drive
+    needs: [prepare, build]
+    if: needs.prepare.outputs.mode == 'download'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # Chỉ 1 job tải tại một thời điểm (không dùng cùng session Telegram song song).
+    # Worker đã tự xếp hàng phía trước, đây là lớp chặn dự phòng.
+    concurrency:
+      group: tg-dl-download
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      CHAT_ID: ${{ needs.prepare.outputs.chat_id }}
+      JOB_ID: ${{ needs.prepare.outputs.job_id }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tdl-bin
+          path: bin
+      - name: Cài rclone (ghim phiên bản + checksum)
+        run: bash scripts/install_rclone.sh
+      - name: Dựng sandbox cho tdl (user riêng + chặn mạng)
+        run: |
+          bash scripts/sandbox.sh setup "$PWD/bin/tdl"
+          bash scripts/sandbox.sh selftest
+      - name: Tải và upload
+        timeout-minutes: 170
+        env:
+          LINKS: ${{ needs.prepare.outputs.links }}
+          ACCOUNT: ${{ needs.prepare.outputs.account }}
+          FOLDER: ${{ needs.prepare.outputs.folder }}
+          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'TeleDownloads' }}
+          SAVE_CAPTION: ${{ vars.SAVE_CAPTION || 'true' }}
+          DL_DELAY: ${{ vars.DL_DELAY || '3s' }}
+          TDL_SESSION_SUB: ${{ secrets.TDL_SESSION_SUB }}
+          TDL_SESSION_MAIN: ${{ secrets.TDL_SESSION_MAIN }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/download.sh
+      - name: Báo lỗi
+        if: failure()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          bash scripts/tg.sh "❌ Job ${JOB_ID:-?} lỗi giữa chừng. Xem log: ${RUN_URL}" || true
+      - name: Báo hủy
+        if: cancelled()
+        run: |
+          bash scripts/tg.sh "⏹ Job ${JOB_ID:-?} đã bị hủy hoặc quá thời gian." || true
+      - name: Dọn dẹp (luôn chạy)
+        if: always()
+        run: |
+          bash scripts/sandbox.sh teardown || true
+          bash scripts/cleanup.sh || true
+
+  drive:
+    name: Thao tác thư mục Drive
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'drive'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CHAT_ID: ${{ needs.prepare.outputs.chat_id }}
+      JOB_ID: ${{ needs.prepare.outputs.job_id }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/install_rclone.sh
+      - name: Drive op
+        timeout-minutes: 8
+        env:
+          OP: ${{ needs.prepare.outputs.op }}
+          DPATH: ${{ needs.prepare.outputs.path }}
+          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'TeleDownloads' }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: bash scripts/drive.sh
+      - if: failure()
+        run: |
+          bash scripts/tg.sh "❌ Thao tác Drive lỗi (job ${JOB_ID:-?})." || true
+      - if: always()
+        run: bash scripts/cleanup.sh || true

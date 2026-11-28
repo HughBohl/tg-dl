@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Chuẩn hóa + kiểm tra đầu vào (không dùng secret). Mọi giá trị đều coi là không tin cậy.
+set -euo pipefail
+
+MAX_LINKS=60          # tối đa link/lượt (sau khi mở rộng khoảng)
+MAX_RANGE=50          # tối đa 50 tin trong một khoảng a-b
+
+die() { echo "::error::$*"; exit 1; }
+
+if [[ "${EVENT_NAME}" == "repository_dispatch" ]]; then
+  SRC="${PAYLOAD}"
+  MODE="${EVENT_ACTION}"
+else
+  SRC="${INPUTS}"
+  MODE="$(jq -r '.mode // "selftest"' <<<"$SRC")"
+fi
+
+get() { jq -r --arg k "$1" '.[$k] // "" | if type=="string" then . else tojson end' <<<"$SRC"; }
+
+case "$MODE" in download|drive|selftest) ;; *) die "mode không hợp lệ" ;; esac
+
+CHAT_ID="$(get chat_id)"; JOB_ID="$(get job_id)"
+[[ -z "$CHAT_ID" || "$CHAT_ID" =~ ^-?[0-9]{1,20}$ ]] || die "chat_id không hợp lệ"
+[[ -z "$JOB_ID" ]] && JOB_ID="gh${GITHUB_RUN_ID:-0}"
+[[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "job_id không hợp lệ"
+
+# Kiểm tra đường dẫn thư mục Drive (tương đối dưới DRIVE_ROOT)
+check_path() {
+  local p="$1"
+  [[ ${#p} -le 200 ]] || die "đường dẫn quá dài"
+  [[ "$p" != *$'\n'* && "$p" != *$'\r'* ]] || die "đường dẫn có ký tự xuống dòng"
+  if LC_ALL=C grep -q '[[:cntrl:]]' <<<"$p"; then die "đường dẫn có ký tự điều khiển"; fi
+  [[ "$p" != *'\'* && "$p" != *':'* && "$p" != *'"'* ]] || die "đường dẫn có ký tự cấm (\\ : \")"
+  local seg parts=()
+  IFS='/' read -r -a parts <<<"$p"
+  for seg in "${parts[@]}"; do
+    [[ "$seg" != ".." && "$seg" != "." ]] || die "đường dẫn có . hoặc .."
+    [[ "$seg" != -* ]] || die "tên thư mục không được bắt đầu bằng -"
+  done
+}
+norm_path() { local p="$1"; p="${p#/}"; p="${p%/}"; while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done; printf '%s' "$p"; }
+
+ACCOUNT="auto"; FOLDER=""; OP=""; DPATH=""; LINKS="[]"; COUNT=0
+
+if [[ "$MODE" == "download" ]]; then
+  ACCOUNT="$(get account)"; [[ -z "$ACCOUNT" ]] && ACCOUNT=auto
+  case "$ACCOUNT" in auto|sub|main) ;; *) die "account không hợp lệ" ;; esac
+  FOLDER="$(norm_path "$(get folder)")"; check_path "$FOLDER"
+
+  RAW="$(jq -c '.links // empty' <<<"$SRC")"
+  if [[ -z "$RAW" || "$RAW" == '""' ]]; then die "không có link"; fi
+  if jq -e 'type=="string"' >/dev/null <<<"$RAW"; then
+    s="$(jq -r . <<<"$RAW")"
+    if jq -e 'type=="array"' >/dev/null 2>&1 <<<"$s"; then RAW="$s"; else RAW="$(jq -Rc 'split(" ")|map(select(length>0))' <<<"$s")"; fi
+  fi
+  jq -e 'type=="array" and length<=200 and all(.[]; type=="string")' >/dev/null <<<"$RAW" || die "links phải là mảng chuỗi"
+
+  RE='^https://t\.me/(c/[0-9]{5,20}(/[0-9]{1,10})?|[A-Za-z][A-Za-z0-9_]{3,31}(/[0-9]{1,10})?)/([0-9]{1,10})(-([0-9]{1,10}))?$'
+  declare -A seen=(); out=()
+  while IFS= read -r l; do
+    l="${l%%\?*}"; l="${l/http:\/\//https://}"; l="${l/https:\/\/telegram.me\//https://t.me/}"
+    [[ "$l" =~ $RE ]] || die "link không hợp lệ: ${l:0:80}"
+    base="${l%/*}"; a="${BASH_REMATCH[4]}"; b="${BASH_REMATCH[6]:-$a}"
+    (( b >= a )) || die "khoảng ngược: $a-$b"
+    (( b - a + 1 <= MAX_RANGE )) || die "khoảng quá lớn (tối đa $MAX_RANGE)"
+    for ((i=a; i<=b; i++)); do
+      u="$base/$i"
+      [[ -n "${seen[$u]:-}" ]] && continue
+      seen[$u]=1; out+=("$u")
+    done
+  done < <(jq -r '.[]' <<<"$RAW")
+  COUNT=${#out[@]}
+  (( COUNT > 0 )) || die "không có link"
+  (( COUNT <= MAX_LINKS )) || die "quá nhiều link ($COUNT > $MAX_LINKS)"
+  LINKS="$(printf '%s\n' "${out[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
+elif [[ "$MODE" == "drive" ]]; then
+  OP="$(get op)"; case "$OP" in ls|mkdir) ;; *) die "op không hợp lệ" ;; esac
+  DPATH="$(norm_path "$(get path)")"; check_path "$DPATH"
+  [[ "$OP" != "mkdir" || -n "$DPATH" ]] || die "mkdir cần tên thư mục"
+fi
+
+{
+  echo "mode=$MODE"; echo "links=$LINKS"; echo "count=$COUNT"; echo "account=$ACCOUNT"
+  echo "op=$OP"; echo "chat_id=$CHAT_ID"; echo "job_id=$JOB_ID"
+  d="EOF_$(openssl rand -hex 8)"
+  echo "folder<<$d"; printf '%s\n' "$FOLDER"; echo "$d"
+  echo "path<<$d"; printf '%s\n' "$DPATH"; echo "$d"
+} >> "$GITHUB_OUTPUT"
+echo "mode=$MODE count=$COUNT account=$ACCOUNT job=$JOB_ID"

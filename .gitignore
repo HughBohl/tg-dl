@@ -1,0 +1,5 @@
+node_modules/
+*.json.session
+sess_*.json
+rclone.conf
+.wrangler/
