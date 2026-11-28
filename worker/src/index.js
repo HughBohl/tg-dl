@@ -1,30 +1,39 @@
-// tg-dl Worker: bot Telegram chỉ phục vụ các ID trong OWNER_ID (danh sách cách nhau bởi dấu phẩy).
+// tg-dl Worker: bot Telegram chỉ phục vụ các ID trong OWNER_ID (danh sách cách nhau bởi dấu phẩy),
+// xếp hàng việc tải, gọi GitHub Actions, nhận nút "❌ Hủy" (callback_query).
 // Secrets (đặt bằng dashboard/wrangler, KHÔNG để trong code): TG_BOT_TOKEN, OWNER_ID, GH_PAT
-// Vars: GH_REPO, GH_WORKFLOW, DAILY_LIMIT, MAX_PER_MSG, DEFAULT_FOLDER. KV binding: STATE
+// Vars: GH_REPO, GH_WORKFLOW, DAILY_LIMIT, MAX_PER_MSG, DRIVE_ROOT_NAME. KV binding: STATE
 
 const LINK_RE = /https?:\/\/(?:t|telegram)\.me\/(c\/\d{5,20}(?:\/\d{1,10})?|[A-Za-z][A-Za-z0-9_]{3,31}(?:\/\d{1,10})?)\/(\d{1,10})(?:-(\d{1,10}))?/g;
 const MAX_RANGE = 50;
 const LOCK_GRACE_MS = 120_000; // sau khi dispatch, coi như đang chạy 2 phút dù GitHub chưa hiện run
 const STALE_ACTIVE_MS = 4 * 3600_000;
+const JOB_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
-const HELP = `🤖 tg-dl – tải media Telegram lên Drive
+const root = (env) => (env.DRIVE_ROOT_NAME || "Tlg");
 
-Gửi link tin nhắn (1 hoặc nhiều):
-  https://t.me/c/4357873265/1521
-  https://t.me/c/4357873265/1521-1530  (khoảng, tối đa ${MAX_RANGE})
+const HELP = `🤖 tg-dl – tải media Telegram lên Drive (chỉ ảnh/video, không lưu văn bản)
+
+Gửi link tin nhắn. Bot tự chia thư mục:
+• 1 link, tin chỉ có 1 ảnh/video → Tlg/đơn lẻ
+• 1 link, tin là album (nhiều ảnh/video) → Tlg/album/<số mới> (số lớn nhất + 1)
+• Nhiều link trong CÙNG 1 tin nhắn (cách nhau bằng dấu cách hoặc xuống dòng) → coi là 1 album, luôn vào Tlg/album/<số mới>
+• Khoảng link: https://t.me/c/123456/1521-1530 (tối đa ${MAX_RANGE} tin)
+
 /main <link…>  – ép dùng tài khoản chính
 /sub <link…>   – chỉ dùng tài khoản phụ
 /force <link…> – tải lại cả link đã tải trong 7 ngày
 
-Thư mục Drive (bên trong thư mục gốc):
-/folder        – xem thư mục đang lưu
-/cd <đường dẫn> – đổi (vd: /cd Phim/2026, /cd .., /cd /)
-/mkdir <tên>   – tạo thư mục con trong thư mục hiện tại
-/ls [đường dẫn] – liệt kê thư mục con
+Chọn thư mục thủ công:
+/cd <đường dẫn> – CHỈ áp dụng cho lần tải kế tiếp (vd: /cd album/17 để thêm vào album 17), tính từ thư mục gốc
+/auto           – quay lại tự động (mặc định)
+/folder         – xem chế độ hiện tại
+/mkdir <tên>    – tạo thư mục (tính từ gốc, vd: /mkdir album/50)
+/ls [đường dẫn] – liệt kê thư mục con (mặc định: gốc)
 
 /status – trạng thái, hàng chờ, số lượt hôm nay
 /cancel – hủy việc đang chạy và xóa hàng chờ
-/help   – trợ giúp`;
+/help   – trợ giúp
+Khi đang tải có nút ❌ Hủy ngay dưới tin trạng thái.`;
 
 export default {
   async fetch(req, env, ctx) {
@@ -32,6 +41,7 @@ export default {
     try {
       if (req.method === "POST" && url.pathname === "/webhook") return await webhook(req, env, ctx);
       if (req.method === "GET" && url.pathname === "/setup") return await setup(req, env);
+      if (req.method === "GET" && url.pathname === "/job-state") return await jobState(url, env);
       if (url.pathname === "/") return new Response("ok");
       return new Response("not found", { status: 404 });
     } catch (e) {
@@ -57,37 +67,27 @@ function parseOwnerIds(raw) {
   }
   return out;
 }
-
-function ownerIds(env) {
-  return parseOwnerIds(env.OWNER_ID);
-}
-
-function firstOwner(env) {
-  try { return ownerIds(env)[0] || ""; } catch { return ""; }
-}
-
-function isOwner(env, id) {
-  try { return ownerIds(env).includes(String(id ?? "")); } catch { return false; }
-}
+const ownerIds = (env) => parseOwnerIds(env.OWNER_ID);
+function firstOwner(env) { try { return ownerIds(env)[0] || ""; } catch { return ""; } }
+function isOwner(env, id) { try { return ownerIds(env).includes(String(id ?? "")); } catch { return false; } }
 
 function configured(env) {
   const miss = [];
   if (!env.TG_BOT_TOKEN) miss.push("TG_BOT_TOKEN");
-  try {
-    if (!ownerIds(env).length) miss.push("OWNER_ID");
-  } catch {
-    miss.push("OWNER_ID");
-  }
+  try { if (!ownerIds(env).length) miss.push("OWNER_ID"); } catch { miss.push("OWNER_ID"); }
   if (!env.GH_PAT) miss.push("GH_PAT");
   return miss;
 }
 
-async function webhookSecret(env) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.TG_BOT_TOKEN),
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function hmacHex(keyStr, msg) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(keyStr),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("tg-dl-webhook-v1"));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 48);
+  return hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg)));
 }
+const webhookSecret = async (env) => (await hmacHex(env.TG_BOT_TOKEN, "tg-dl-webhook-v1")).slice(0, 48);
+// Chữ ký để workflow hỏi "job này đã bị hủy chưa" (workflow có TG_BOT_TOKEN, không cần secret mới).
+const jobSig = (env, job) => hmacHex(env.TG_BOT_TOKEN, `cancel:${job}`);
 
 function safeEq(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
@@ -109,16 +109,40 @@ async function tg(env, method, body) {
   if (!r.ok) console.error("tg", method, r.status);
   return r;
 }
+
 function say(env, text, chatId) {
   let owners;
   try { owners = ownerIds(env); } catch { owners = []; }
-  let dest = (chatId != null && String(chatId) !== "") ? String(chatId) : (owners[0] || "");
+  const dest = (chatId != null && String(chatId) !== "") ? String(chatId) : (owners[0] || "");
   if (!dest) return Promise.resolve(null);
   if (owners.length && !owners.includes(dest)) {
     console.warn("chat_id không nằm trong OWNER_ID, bỏ qua gửi tin");
     return Promise.resolve(null);
   }
   return tg(env, "sendMessage", { chat_id: dest, text: String(text).slice(0, 4000), disable_web_page_preview: true });
+}
+
+const cancelKb = (jobId) => ({ inline_keyboard: [[{ text: "❌ Hủy", callback_data: `c:${jobId}` }]] });
+
+// Gửi tin trạng thái có nút Hủy; trả về message_id (hoặc "").
+async function sendStatus(env, chatId, text, jobId) {
+  try {
+    const r = await tg(env, "sendMessage", {
+      chat_id: String(chatId), text: String(text).slice(0, 4000),
+      reply_markup: cancelKb(jobId), disable_web_page_preview: true,
+    });
+    const j = await r.json().catch(() => ({}));
+    return j && j.result && j.result.message_id ? String(j.result.message_id) : "";
+  } catch (e) { console.error("sendStatus", e && e.message); return ""; }
+}
+async function editStatus(env, chatId, msgId, text, jobId /* undefined = bỏ nút */) {
+  if (!msgId) return;
+  try {
+    await tg(env, "editMessageText", {
+      chat_id: String(chatId), message_id: Number(msgId), text: String(text).slice(0, 4000),
+      reply_markup: jobId ? cancelKb(jobId) : { inline_keyboard: [] }, disable_web_page_preview: true,
+    });
+  } catch (e) { console.error("editStatus", e && e.message); }
 }
 
 async function gh(env, path, init = {}) {
@@ -142,9 +166,9 @@ async function getJSON(env, key, def) {
 }
 const putJSON = (env, key, v, opt) => env.STATE.put(key, JSON.stringify(v), opt);
 
-// Chuẩn hóa thư mục: không '..', không ký tự điều khiển, không \ : "
+// Chuẩn hóa thư mục: không '..', không ký tự điều khiển, không \ : ", chuẩn hóa Unicode NFC.
 function cleanPath(p) {
-  p = String(p || "").trim().replace(/\/+/g, "/").replace(/^\/|\/$/g, "");
+  p = String(p || "").trim().normalize("NFC").replace(/\/+/g, "/").replace(/^\/|\/$/g, "");
   if (p.length > 200) throw new Error("đường dẫn quá dài (tối đa 200 ký tự)");
   if (/[\u0000-\u001f\u007f\\:"]/.test(p)) throw new Error('đường dẫn có ký tự cấm (\\ : " hoặc ký tự điều khiển)');
   for (const s of p.split("/")) {
@@ -156,7 +180,7 @@ function cleanPath(p) {
 function resolvePath(cur, arg) {
   arg = String(arg || "").trim();
   if (arg === "/" || arg === "") return "";
-  let parts = arg.startsWith("/") ? [] : (cur ? cur.split("/") : []);
+  const parts = arg.startsWith("/") ? [] : (cur ? cur.split("/") : []);
   for (const s of arg.split("/")) {
     if (!s || s === ".") continue;
     if (s === "..") { parts.pop(); continue; }
@@ -165,7 +189,8 @@ function resolvePath(cur, arg) {
   return cleanPath(parts.join("/"));
 }
 
-function extractLinks(text) {
+// Tách link; trả {links, group}. group = tin nhắn có nhiều hơn 1 link (sau khi mở rộng khoảng) -> luôn là album.
+function planLinks(text) {
   const out = [];
   const seen = new Set();
   for (const m of text.matchAll(LINK_RE)) {
@@ -179,12 +204,26 @@ function extractLinks(text) {
       if (!seen.has(u)) { seen.add(u); out.push(u); }
     }
   }
-  return out;
+  return { links: out, group: out.length > 1 };
+}
+const extractLinks = (text) => planLinks(text).links;
+
+function parseCancelData(d) {
+  const m = /^c:([A-Za-z0-9_-]{1,40})$/.exec(String(d || ""));
+  return m ? m[1] : "";
 }
 
 const newJobId = () => `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 // ---------------- routes ----------------
+async function jobState(url, env) {
+  if (!env.TG_BOT_TOKEN) return new Response("not configured", { status: 503 });
+  const job = url.searchParams.get("job") || "";
+  const sig = url.searchParams.get("sig") || "";
+  if (!JOB_RE.test(job) || !safeEq(sig, await jobSig(env, job))) return new Response("forbidden", { status: 403 });
+  return new Response((await env.STATE.get(`cancel:${job}`)) ? "cancel" : "ok", { headers: { "cache-control": "no-store" } });
+}
+
 async function setup(req, env) {
   let owners;
   try { owners = ownerIds(env); } catch (e) {
@@ -199,15 +238,15 @@ async function setup(req, env) {
   const r1 = await tg(env, "setWebhook", {
     url: `${origin}/webhook`,
     secret_token: await webhookSecret(env),
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     drop_pending_updates: true,
     max_connections: 5,
   });
   const j1 = await r1.json().catch(() => ({}));
   const commands = [
-    ["folder", "Xem thư mục đang lưu"], ["cd", "Đổi thư mục"], ["mkdir", "Tạo thư mục"],
-    ["ls", "Liệt kê thư mục"], ["main", "Tải bằng tài khoản chính"], ["status", "Trạng thái"],
-    ["cancel", "Hủy việc đang chạy"], ["help", "Trợ giúp"],
+    ["folder", "Xem chế độ thư mục"], ["cd", "Chọn thư mục cho lần tải kế tiếp"], ["auto", "Quay lại tự động chia thư mục"],
+    ["mkdir", "Tạo thư mục"], ["ls", "Liệt kê thư mục"], ["main", "Tải bằng tài khoản chính"],
+    ["status", "Trạng thái"], ["cancel", "Hủy việc đang chạy"], ["help", "Trợ giúp"],
   ].map(([command, description]) => ({ command, description }));
   for (const id of owners) {
     await tg(env, "setMyCommands", { commands, scope: { type: "chat", chat_id: Number(id) } });
@@ -224,17 +263,25 @@ async function webhook(req, env, ctx) {
   if (!safeEq(got, await webhookSecret(env))) return new Response("forbidden", { status: 403 });
   let upd;
   try { upd = await req.json(); } catch { return new Response("ok"); }
-  const msg = upd && upd.message;
-  // Chỉ các ID trong OWNER_ID, chỉ chat riêng; người khác: im lặng hoàn toàn.
-  if (!msg || !msg.from || !isOwner(env, msg.from.id) || !msg.chat || msg.chat.type !== "private") {
-    return new Response("ok");
-  }
+  if (!upd || typeof upd !== "object") return new Response("ok");
+
+  const msg = upd.message;
+  const cb = upd.callback_query;
+  const from = msg ? msg.from : cb ? cb.from : null;
+  const chat = msg ? msg.chat : cb && cb.message ? cb.message.chat : null;
+  // Chỉ các ID trong OWNER_ID, chỉ chat riêng; người khác: im lặng hoàn toàn (kể cả nút bấm).
+  if (!from || !isOwner(env, from.id) || !chat || chat.type !== "private") return new Response("ok");
+
   if (typeof upd.update_id === "number") {
     const k = `upd:${upd.update_id}`;
     if (await env.STATE.get(k)) return new Response("ok"); // Telegram gửi lặp
     await env.STATE.put(k, "1", { expirationTtl: 86400 });
   }
-  const chatId = String(msg.chat.id);
+  const chatId = String(chat.id);
+  if (cb) {
+    ctx.waitUntil(onCallback(env, cb, chatId).catch((e) => console.error("callback", e && e.message)));
+    return new Response("ok");
+  }
   ctx.waitUntil(handle(env, msg, chatId).catch(async (e) => {
     console.error("handle", e && e.message);
     await say(env, `⚠️ Lỗi: ${e && e.message ? e.message : "không rõ"}`, chatId).catch(() => {});
@@ -242,52 +289,101 @@ async function webhook(req, env, ctx) {
   return new Response("ok");
 }
 
+// ---------------- hủy ----------------
+async function activeRuns(env) {
+  const r = await gh(env, `/actions/workflows/${env.GH_WORKFLOW}/runs?per_page=20`);
+  if (!r.ok) throw new Error(`GitHub HTTP ${r.status}`);
+  const j = await r.json();
+  return (j.workflow_runs || []).filter((x) => x.status !== "completed" && /^download /.test(x.display_title || x.name || ""));
+}
+
+// Trả về: "queued" (đã xóa khỏi hàng), "running" (đã gửi lệnh hủy), "none" (không còn chạy).
+async function cancelJob(env, jobId) {
+  await env.STATE.put(`cancel:${jobId}`, "1", { expirationTtl: 86400 });
+  const q = await getJSON(env, "queue", []);
+  const idx = q.findIndex((j) => j.job_id === jobId);
+  if (idx >= 0) {
+    const [job] = q.splice(idx, 1);
+    await putJSON(env, "queue", q);
+    await editStatus(env, job.chat_id || firstOwner(env), job.msg_id, `⏹ Đã hủy job ${jobId} (chưa chạy).`);
+    return "queued";
+  }
+  let runs = [];
+  try { runs = (await activeRuns(env)).filter((x) => (x.display_title || "").includes(jobId)); } catch (e) { console.error(e.message); }
+  const act = await getJSON(env, "active", null);
+  const recent = act && act.job_id === jobId && Date.now() - act.at < LOCK_GRACE_MS;
+  if (!runs.length && !recent) return "none";
+  for (const x of runs) await gh(env, `/actions/runs/${x.id}/cancel`, { method: "POST" }).catch(() => {});
+  return "running";
+}
+
+async function onCallback(env, cb, chatId) {
+  const jobId = parseCancelData(cb.data);
+  const answer = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text }).catch(() => {});
+  if (!jobId) return answer("Nút không hợp lệ.");
+  if (configured(env).length) return answer("Bot chưa cấu hình xong.");
+  const res = await cancelJob(env, jobId);
+  if (res === "none") {
+    await answer("Job này đã xong hoặc không còn chạy.");
+    return;
+  }
+  await answer("Đang hủy…");
+  if (res === "running" && cb.message) {
+    await editStatus(env, chatId, String(cb.message.message_id), `⏹ Đang hủy job ${jobId}… (xóa file đã tải, chưa upload gì thêm)`);
+  }
+}
+
+// ---------------- lệnh ----------------
 async function handle(env, msg, chatId) {
   const text = String(msg.text || msg.caption || "").trim();
   if (!text) return;
   const reply = (t) => say(env, t, chatId);
   const miss = configured(env);
-  const [cmdRaw, ...rest] = text.split(/\s+/);
+  const [cmdRaw] = text.split(/\s+/);
   const cmd = cmdRaw.startsWith("/") ? cmdRaw.slice(1).split("@")[0].toLowerCase() : "";
   const arg = text.slice(cmdRaw.length).trim();
 
   switch (cmd) {
     case "start": case "help": return reply(HELP);
-    case "folder": return reply(`📁 Đang lưu vào: ${await shownFolder(env)}`);
+    case "folder": return reply(await modeText(env));
+    case "auto": await env.STATE.delete("dest"); return reply("🤖 Đã về chế độ tự động: đơn lẻ / album (số mới).");
     case "cd": {
-      const cur = await curFolder(env);
-      const next = resolvePath(cur, arg);
-      await env.STATE.put("folder", next);
-      return reply(`📁 Đã đổi sang: ${await shownFolder(env)}\n(Thư mục sẽ tự được tạo khi tải file đầu tiên.)`);
+      if (!arg) return reply("Dùng: /cd <đường dẫn> (vd: /cd album/17). Gõ /auto để về tự động.");
+      const next = resolvePath("", arg);
+      if (!next) { await env.STATE.delete("dest"); return reply("🤖 Về chế độ tự động."); }
+      await env.STATE.put("dest", next, { expirationTtl: 7 * 86400 });
+      return reply(`📁 Lần tải KẾ TIẾP sẽ lưu vào: ${root(env)}/${next}\n(Chỉ một lần, sau đó tự về chế độ tự động. Thư mục sẽ được tạo nếu chưa có.)`);
     }
     case "mkdir": {
-      if (!arg) return reply("Dùng: /mkdir <tên>");
-      const p = resolvePath(await curFolder(env), arg);
+      if (!arg) return reply("Dùng: /mkdir <tên>  (tính từ thư mục gốc, vd: /mkdir album/50)");
+      const p = resolvePath("", arg);
+      if (!p) return reply("Cần tên thư mục.");
       if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
       return driveOp(env, "mkdir", p, chatId);
     }
     case "ls": {
-      const p = arg ? resolvePath(await curFolder(env), arg) : await curFolder(env);
+      const p = arg ? resolvePath("", arg) : "";
       if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
       return driveOp(env, "ls", p, chatId);
     }
     case "status": return status(env, chatId);
-    case "cancel": return cancel(env, chatId);
+    case "cancel": return cancelAll(env, chatId);
     case "main": case "sub": case "force": case "": break;
     default: return reply("Lệnh không rõ. Gõ /help.");
   }
 
   // ---- tải ----
   const account = cmd === "main" ? "main" : cmd === "sub" ? "sub" : "auto";
-  let links;
-  try { links = extractLinks(text); } catch (e) { return reply(`❌ ${e.message}`); }
+  let plan;
+  try { plan = planLinks(text); } catch (e) { return reply(`❌ ${e.message}`); }
+  let links = plan.links;
   if (!links.length) return reply("Không thấy link t.me hợp lệ. Gõ /help.");
   const maxPer = parseInt(env.MAX_PER_MSG || "60", 10);
   if (links.length > maxPer) return reply(`❌ Quá nhiều link (${links.length}), tối đa ${maxPer} mỗi lần.`);
   if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
 
   // chống trùng (7 ngày) trừ khi /force
-  let skipped = [];
+  const skipped = [];
   if (cmd !== "force") {
     const fresh = [];
     for (const l of links) ((await env.STATE.get(`seen:${l}`)) ? skipped : fresh).push(l);
@@ -304,24 +400,28 @@ async function handle(env, msg, chatId) {
   await env.STATE.put(dk, String(used + links.length), { expirationTtl: 3 * 86400 });
   for (const l of links) await env.STATE.put(`seen:${l}`, "1", { expirationTtl: 7 * 86400 });
 
-  const job = { job_id: newJobId(), links, account, folder: await curFolder(env), chat_id: String(chatId), created: Date.now(), attempts: 0 };
+  const dest = (await env.STATE.get("dest")) || "";
+  if (dest) await env.STATE.delete("dest"); // /cd chỉ áp dụng một lần
+  const job = {
+    job_id: newJobId(), links, account, folder: dest, group: plan.group, chat_id: chatId,
+    msg_id: "", created: Date.now(), attempts: 0,
+  };
   const q = await getJSON(env, "queue", []);
   q.push(job);
-  await putJSON(env, "queue", q);
-  await reply(`📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account}) → ${await shownFolder(env)}` +
+  const where = dest ? `${root(env)}/${dest}` : (job.group ? `${root(env)}/album/<số mới>` : `${root(env)} (tự chia: đơn lẻ / album)`);
+  const head = `📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account})\n📁 ${where}` +
     (skipped.length ? `\n⏭ Bỏ qua ${skipped.length} link trùng (dùng /force để tải lại).` : "") +
-    (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : ""));
+    (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : "\n⏳ Đang chờ khởi động…");
+  job.msg_id = await sendStatus(env, chatId, head, job.job_id);
+  await putJSON(env, "queue", q);
   await pump(env);
 }
 
-async function curFolder(env) {
-  const f = await env.STATE.get("folder");
-  if (f !== null) return f;
-  return cleanPath(env.DEFAULT_FOLDER || "");
-}
-async function shownFolder(env) {
-  const f = await curFolder(env);
-  return `Drive/<gốc>${f ? "/" + f : ""}`;
+async function modeText(env) {
+  const d = await env.STATE.get("dest");
+  return d
+    ? `📁 Lần tải kế tiếp (một lần): ${root(env)}/${d}\nGõ /auto để về tự động.`
+    : `🤖 Chế độ tự động:\n• 1 ảnh/video → ${root(env)}/đơn lẻ\n• album hoặc nhiều link trong 1 tin → ${root(env)}/album/<số mới>`;
 }
 
 async function driveOp(env, op, path, chatId) {
@@ -332,13 +432,6 @@ async function driveOp(env, op, path, chatId) {
   });
   if (r.status !== 204) return say(env, `❌ Không gọi được GitHub (HTTP ${r.status}). Kiểm tra GH_PAT.`, dest);
   return say(env, op === "ls" ? "🔎 Đang lấy danh sách thư mục… (khoảng 30–60 giây)" : "🛠 Đang tạo thư mục… (khoảng 30–60 giây)", dest);
-}
-
-async function activeRuns(env) {
-  const r = await gh(env, `/actions/workflows/${env.GH_WORKFLOW}/runs?per_page=20`);
-  if (!r.ok) throw new Error(`GitHub HTTP ${r.status}`);
-  const j = await r.json();
-  return (j.workflow_runs || []).filter((x) => x.status !== "completed" && /^download /.test(x.display_title || x.name || ""));
 }
 
 // Gửi job kế tiếp khi không có job tải nào đang chạy (khóa tuần tự).
@@ -354,25 +447,33 @@ async function pump(env) {
     return;
   }
   const job = q[0];
+  if (await env.STATE.get(`cancel:${job.job_id}`)) { // bị hủy khi đang chờ
+    q.shift(); await putJSON(env, "queue", q);
+    await editStatus(env, job.chat_id, job.msg_id, `⏹ Đã hủy job ${job.job_id} (chưa chạy).`);
+    return;
+  }
   const r = await gh(env, `/actions/workflows/${env.GH_WORKFLOW}/dispatches`, {
     method: "POST",
     body: JSON.stringify({
       ref: "main",
       inputs: {
         mode: "download", links: JSON.stringify(job.links), account: job.account,
-        folder: job.folder, chat_id: String(job.chat_id || firstOwner(env)), job_id: job.job_id,
+        folder: job.folder || "", chat_id: String(job.chat_id || firstOwner(env)), job_id: job.job_id,
+        msg_id: String(job.msg_id || ""), group: job.group ? "true" : "false",
       },
     }),
   });
   if (r.status === 204) {
     q.shift();
     await putJSON(env, "queue", q);
-    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: job.links.length });
+    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: job.links.length, chat_id: job.chat_id, msg_id: job.msg_id });
+    await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n🔗 ${job.links.length} link`, job.job_id);
     return;
   }
   job.attempts = (job.attempts || 0) + 1;
   if (job.attempts >= 3) {
     q.shift();
+    await editStatus(env, job.chat_id, job.msg_id, `❌ Job ${job.job_id}: GitHub từ chối 3 lần (HTTP ${r.status}), đã bỏ. Kiểm tra GH_PAT/repo.`);
     await say(env, `❌ Job ${job.job_id}: GitHub từ chối 3 lần (HTTP ${r.status}), đã bỏ. Kiểm tra GH_PAT/repo.`, job.chat_id || firstOwner(env));
   }
   await putJSON(env, "queue", q);
@@ -390,7 +491,7 @@ async function status(env, chatId) {
     } catch (e) { runs = `không đọc được (${e.message})`; }
   }
   return say(env, [
-    `📁 Thư mục: ${await shownFolder(env)}`,
+    await modeText(env),
     `📊 Hôm nay: ${used}/${limit(env)} link`,
     `⏳ Hàng chờ: ${q.length} job${q.length ? " (" + q.map((j) => `${j.job_id}:${j.links.length}`).join(", ") + ")" : ""}`,
     `🏃 Đang chạy:\n${runs}`,
@@ -398,9 +499,15 @@ async function status(env, chatId) {
   ].filter(Boolean).join("\n"), chatId);
 }
 
-async function cancel(env, chatId) {
+async function cancelAll(env, chatId) {
   const q = await getJSON(env, "queue", []);
   await putJSON(env, "queue", []);
+  for (const j of q) {
+    await env.STATE.put(`cancel:${j.job_id}`, "1", { expirationTtl: 86400 });
+    await editStatus(env, j.chat_id, j.msg_id, `⏹ Đã hủy job ${j.job_id} (chưa chạy).`);
+  }
+  const act = await getJSON(env, "active", null);
+  if (act && act.job_id) await env.STATE.put(`cancel:${act.job_id}`, "1", { expirationTtl: 86400 });
   await env.STATE.delete("active");
   let n = 0, err = "";
   if (!configured(env).length) {
@@ -414,4 +521,4 @@ async function cancel(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { extractLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner };
+export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig };

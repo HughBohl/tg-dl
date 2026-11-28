@@ -26,7 +26,7 @@ on:
         options: [auto, sub, main]
         default: auto
       folder:
-        description: "Thư mục con dưới DRIVE_ROOT"
+        description: "Để trống = tự chia (đơn lẻ / album/N). Có giá trị = lưu thẳng vào thư mục con này dưới DRIVE_ROOT"
         type: string
         default: ""
       op:
@@ -44,6 +44,15 @@ on:
       job_id:
         type: string
         default: ""
+      msg_id:
+        description: "ID tin trạng thái Telegram do Worker tạo (để trống: workflow tự gửi)"
+        type: string
+        default: ""
+      group:
+        description: "true = coi như 1 album (nhiều link trong cùng tin nhắn)"
+        type: choice
+        options: [auto, "true", "false"]
+        default: auto
 
 permissions: {}
 
@@ -71,6 +80,8 @@ jobs:
       path: ${{ steps.p.outputs.path }}
       chat_id: ${{ steps.p.outputs.chat_id }}
       job_id: ${{ steps.p.outputs.job_id }}
+      msg_id: ${{ steps.p.outputs.msg_id }}
+      group: ${{ steps.p.outputs.group }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +152,8 @@ jobs:
       - run: bash scripts/install_rclone.sh
       - run: bash scripts/sandbox.sh setup "$PWD/bin/tdl"
       - run: bash scripts/sandbox.sh selftest
+      - name: E2E giả lập (tdl giả + Drive cục bộ, không Telegram)
+        run: bash test/e2e.sh
       - if: always()
         run: bash scripts/sandbox.sh teardown || true
 
@@ -160,6 +173,7 @@ jobs:
     env:
       CHAT_ID: ${{ needs.prepare.outputs.chat_id }}
       JOB_ID: ${{ needs.prepare.outputs.job_id }}
+      MSG_ID: ${{ needs.prepare.outputs.msg_id }}
       OWNER_ID: ${{ secrets.OWNER_ID }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
     steps:
@@ -182,8 +196,9 @@ jobs:
           LINKS: ${{ needs.prepare.outputs.links }}
           ACCOUNT: ${{ needs.prepare.outputs.account }}
           FOLDER: ${{ needs.prepare.outputs.folder }}
-          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'TeleDownloads' }}
-          SAVE_CAPTION: ${{ vars.SAVE_CAPTION || 'true' }}
+          GROUP: ${{ needs.prepare.outputs.group }}
+          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'Tlg' }}
+          WORKER_URL: ${{ vars.WORKER_URL || 'https://tg-dl.huyvugc.workers.dev' }}
           DL_DELAY: ${{ vars.DL_DELAY || '3s' }}
           TDL_SESSION_SUB: ${{ secrets.TDL_SESSION_SUB }}
           TDL_SESSION_MAIN: ${{ secrets.TDL_SESSION_MAIN }}
@@ -195,11 +210,11 @@ jobs:
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          [ -f "$RUNNER_TEMP/notified" ] || bash scripts/tg.sh "❌ Job ${JOB_ID:-?} lỗi giữa chừng. Xem log: ${RUN_URL}" || true
+          [ -f "$RUNNER_TEMP/tgdl/notified" ] || bash scripts/status.sh error "❌ Job ${JOB_ID:-?} lỗi giữa chừng. Xem log: ${RUN_URL}" || true
       - name: Báo hủy
         if: cancelled()
         run: |
-          bash scripts/tg.sh "⏹ Job ${JOB_ID:-?} đã bị hủy hoặc quá thời gian." || true
+          [ -f "$RUNNER_TEMP/tgdl/notified" ] || bash scripts/status.sh canceled "⏹ Job ${JOB_ID:-?} đã bị hủy hoặc quá thời gian. Các file đã tải đang được xóa, chưa chắc đã upload." || true
       - name: Dọn dẹp (luôn chạy)
         if: always()
         run: |
@@ -229,11 +244,11 @@ jobs:
         env:
           OP: ${{ needs.prepare.outputs.op }}
           DPATH: ${{ needs.prepare.outputs.path }}
-          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'TeleDownloads' }}
+          DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'Tlg' }}
           CONF_RCLONE: ${{ secrets.RCLONE_CONF }}
         run: bash scripts/drive.sh
       - if: failure()
         run: |
-          [ -f "$RUNNER_TEMP/notified" ] || bash scripts/tg.sh "❌ Thao tác Drive lỗi (job ${JOB_ID:-?})." || true
+          [ -f "$RUNNER_TEMP/tgdl/notified" ] || bash scripts/tg.sh "❌ Thao tác Drive lỗi (job ${JOB_ID:-?})." || true
       - if: always()
         run: bash scripts/cleanup.sh || true

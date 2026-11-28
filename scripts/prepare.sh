@@ -19,8 +19,9 @@ get() { jq -r --arg k "$1" '.[$k] // "" | if type=="string" then . else tojson e
 
 case "$MODE" in download|drive|selftest) ;; *) die "mode không hợp lệ" ;; esac
 
-CHAT_ID="$(get chat_id)"; JOB_ID="$(get job_id)"
+CHAT_ID="$(get chat_id)"; JOB_ID="$(get job_id)"; MSG_ID="$(get msg_id)"
 [[ -z "$CHAT_ID" || "$CHAT_ID" =~ ^-?[0-9]{1,20}$ ]] || die "chat_id không hợp lệ"
+[[ -z "$MSG_ID" || "$MSG_ID" =~ ^[0-9]{1,12}$ ]] || die "msg_id không hợp lệ"
 [[ -z "$JOB_ID" ]] && JOB_ID="gh${GITHUB_RUN_ID:-0}"
 [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "job_id không hợp lệ"
 
@@ -40,7 +41,7 @@ check_path() {
 }
 norm_path() { local p="$1"; p="${p#/}"; p="${p%/}"; while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done; printf '%s' "$p"; }
 
-ACCOUNT="auto"; FOLDER=""; OP=""; DPATH=""; LINKS="[]"; COUNT=0
+ACCOUNT="auto"; FOLDER=""; OP=""; DPATH=""; LINKS="[]"; COUNT=0; GROUP="false"
 
 if [[ "$MODE" == "download" ]]; then
   ACCOUNT="$(get account)"; [[ -z "$ACCOUNT" ]] && ACCOUNT=auto
@@ -73,6 +74,9 @@ if [[ "$MODE" == "download" ]]; then
   (( COUNT > 0 )) || die "không có link"
   (( COUNT <= MAX_LINKS )) || die "quá nhiều link ($COUNT > $MAX_LINKS)"
   LINKS="$(printf '%s\n' "${out[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
+  # group=true: tin nhắn có nhiều link (hoặc khoảng) -> luôn là album. Mặc định: nhiều hơn 1 link sau khi mở rộng.
+  G="$(get group)"; [[ "$G" == "auto" ]] && G=""
+  case "$G" in true|false) GROUP="$G" ;; "") (( COUNT > 1 )) && GROUP=true || GROUP=false ;; *) die "group không hợp lệ" ;; esac
 elif [[ "$MODE" == "drive" ]]; then
   OP="$(get op)"; case "$OP" in ls|mkdir) ;; *) die "op không hợp lệ" ;; esac
   DPATH="$(norm_path "$(get path)")"; check_path "$DPATH"
@@ -81,7 +85,7 @@ fi
 
 {
   echo "mode=$MODE"; echo "links=$LINKS"; echo "count=$COUNT"; echo "account=$ACCOUNT"
-  echo "op=$OP"; echo "chat_id=$CHAT_ID"; echo "job_id=$JOB_ID"
+  echo "op=$OP"; echo "chat_id=$CHAT_ID"; echo "job_id=$JOB_ID"; echo "msg_id=$MSG_ID"; echo "group=$GROUP"
   d="EOF_$(openssl rand -hex 8)"
   echo "folder<<$d"; printf '%s\n' "$FOLDER"; echo "$d"
   echo "path<<$d"; printf '%s\n' "$DPATH"; echo "$d"

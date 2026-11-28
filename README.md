@@ -1,12 +1,33 @@
 # tg-dl
 
-Bot Telegram riêng: gửi link tin nhắn `t.me/c/...` → GitHub Actions tải bằng **tdl v0.20.4 (SHA 9d7d49ee, đã audit)** → **rclone v1.76.0** đẩy lên Google Drive → bot báo kết quả.
+Bot Telegram riêng: gửi link tin nhắn `t.me/c/...` → GitHub Actions tải bằng **tdl v0.20.4 (SHA 9d7d49ee, đã audit)** → **rclone v1.76.0** đẩy lên Google Drive (tự chia thư mục) → bot báo tiến trình sống và kết quả. **Chỉ lấy media (ảnh/video/tệp), không lưu chú thích hay văn bản.**
 
 ```
 Telegram → Worker tg-dl (Cloudflare, chỉ phục vụ các ID trong OWNER_ID, xếp hàng, giới hạn/ngày)
         → workflow_dispatch (GH_PAT chỉ có quyền Actions trên repo này)
         → job build (không secret) → job download (sandbox mạng) → Drive
 ```
+
+## Cách bot chia thư mục (mặc định, tự động)
+Gốc trên Drive: `MyDrive/Tlg` (biến repo `DRIVE_ROOT`, mặc định `Tlg`), hai thư mục con **`đơn lẻ`** và **`album`** (tên có dấu, chuẩn hóa Unicode NFC; nếu Drive đã có thư mục cùng tên ở dạng NFD hoặc khác hoa/thường thì dùng lại, không tạo trùng).
+
+| Tin nhắn gửi cho bot | Kết quả |
+|---|---|
+| 1 link, tin đó (sau khi tdl `--group` gom cả album) chỉ có **1** ảnh/video | `Tlg/đơn lẻ/` |
+| 1 link, tin đó là album có **nhiều** ảnh/video (vd. mô tả + 3-4 ảnh + 3-4 video) | thư mục mới `Tlg/album/<N>` |
+| **Nhiều link trong cùng 1 tin nhắn** (cách nhau bằng dấu cách hoặc xuống dòng) hoặc khoảng `.../1521-1530` | coi là 1 album: tải lần lượt, tất cả vào **một** thư mục mới `Tlg/album/<N>` — kể cả khi tổng chỉ có 1 file |
+| Tin chỉ có văn bản / không có media | báo "không có media", không tạo thư mục |
+
+- `N` = số lớn nhất đang có trong `Tlg/album` + 1 (bỏ qua tên không phải số; rỗng thì bắt đầu từ 1). Tính lúc upload bằng `rclone lsf`, kiểm tra lại ngay trước khi `mkdir` và đếm lại sau khi tạo; ngoài ra workflow chỉ chạy 1 job tải một lúc.
+- Tin có "mô tả + ảnh + video": bot chỉ lấy ảnh và video, bỏ phần văn bản.
+- Trùng tên trong thư mục đích: tự thêm `_2`, `_3`… trước đuôi file, không ghi đè.
+- **Thủ công:** `/cd <đường dẫn>` (tính từ `Tlg`, vd. `/cd album/17` để thêm vào album 17) chỉ áp dụng cho **lần tải kế tiếp** rồi tự về tự động (để một lệnh quên không làm lệch các lần sau). `/auto` hủy chọn; `/folder` xem chế độ.
+
+## Tiến trình sống và nút Hủy
+- Khi bạn gửi link, bot gửi 1 tin trạng thái có nút **❌ Hủy** và sửa chính tin đó (tối đa ~1 lần/4 giây, tránh giới hạn của Telegram): giai đoạn (chờ → tải → upload → xong/lỗi), thanh tiến độ và %, link thứ mấy, số file đã tải, tên file đang tải, số file đã lên Drive.
+- % lấy từ đầu ra của tdl nếu đọc được; nếu không thì dựa vào số link/số file. Tổng số file của một album tdl không báo trước, nên tiến độ tổng được tính theo link (tải ≈ 60%) và theo số file khi upload (≈ 40%). **Định dạng đầu ra thật của tdl chưa kiểm được khi chưa đăng nhập: lần chạy thật đầu tiên có thể cần chỉnh cách đọc %.**
+- Bấm ❌ Hủy: Worker kiểm tra người bấm có trong `OWNER_ID`, đặt cờ hủy trong KV, hủy luôn lượt chạy GitHub (PAT có Actions Read/write); workflow cũng tự hỏi Worker mỗi ~8 giây và giữa các file. Đang chờ trong hàng thì bị xóa khỏi hàng. File đã tải bị xóa, **không** upload nửa chừng. Người không có trong `OWNER_ID` bấm nút: bị bỏ qua im lặng.
+- Tin cuối: đường dẫn thư mục + link Drive (nếu lấy được), số file/dung lượng (ảnh/video), danh sách lỗi (tối đa 8 dòng). Có thêm 1 tin mới để điện thoại báo chuông.
 
 ## An toàn
 - tdl build từ source đúng commit đã audit, Go 1.25.14, `CGO_ENABLED=0 -trimpath`, `go mod verify`, `GOTOOLCHAIN=local`.
@@ -20,7 +41,7 @@ Telegram → Worker tg-dl (Cloudflare, chỉ phục vụ các ID trong OWNER_ID,
 - Timeout: job 180 phút, mỗi link 45 phút, upload có retry/timeout. Lỗi/hủy đều báo về Telegram.
 
 ## Lệnh bot
-Gửi link (hoặc nhiều link, hoặc khoảng `/1521-1530`) · `/main <link>` · `/sub <link>` · `/force <link>` · `/folder` · `/cd <path>` · `/mkdir <tên>` · `/ls [path]` · `/status` · `/cancel` · `/help`
+Gửi link (hoặc nhiều link trong 1 tin, hoặc khoảng `/1521-1530`) · `/main <link>` · `/sub <link>` · `/force <link>` · `/cd <path>` (một lần) · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` (tính từ `Tlg`) · `/status` · `/cancel` · `/help`
 
 ## Việc còn lại (theo thứ tự)
 
@@ -51,10 +72,10 @@ GitHub → Settings → Developer settings → Personal access tokens → **Fine
 | `TDL_SESSION_MAIN` | session tài khoản chính (tùy chọn) | sau cùng |
 | `RCLONE_CONF` | nội dung rclone.conf (bước 7) | sau cùng |
 
-Variables (tùy chọn): `DRIVE_ROOT` (mặc định `TeleDownloads`), `SAVE_CAPTION` (`true`), `DL_DELAY` (`3s`).
+Variables (tùy chọn): `DRIVE_ROOT` (mặc định `Tlg`; đặt `.` nếu rclone dùng `root_folder_id` trỏ thẳng vào thư mục Tlg), `DL_DELAY` (`3s`), `WORKER_URL` (mặc định `https://tg-dl.huyvugc.workers.dev`, dùng để workflow hỏi cờ Hủy).
 
 ### 5. Đặt webhook
-Sau khi có `TG_BOT_TOKEN` và `OWNER_ID` trong Worker, mở một lần: `https://tg-dl.huyvugc.workers.dev/setup` → thấy "Webhook đã đặt xong ✅". Từ mỗi tài khoản trong danh sách, nhắn `/start` hoặc `/help` cho bot (cùng một bot, không cần bản sao).
+Sau khi có `TG_BOT_TOKEN` và `OWNER_ID` trong Worker (webhook nhận cả `message` và `callback_query` cho nút Hủy), mở một lần: `https://tg-dl.huyvugc.workers.dev/setup` → thấy "Webhook đã đặt xong ✅". Từ mỗi tài khoản trong danh sách, nhắn `/start` hoặc `/help` cho bot (cùng một bot, không cần bản sao).
 
 ### 6. (Sau cùng) Đăng nhập tdl cho tài khoản phụ
 Trên máy tin cậy, dùng đúng bản tdl v0.20.4 (build từ SHA trên):
@@ -66,7 +87,7 @@ shred -u sess_sub.json
 Thu hồi bất cứ lúc nào: Telegram → Cài đặt → Thiết bị.
 
 ### 7. (Sau cùng) rclone cho Google Drive
-`rclone config` → tạo remote tên **`gdrive`**, loại `drive`, scope khuyên dùng **`drive.file`** (rclone chỉ thấy file/thư mục do nó tạo – an toàn hơn). Nên dùng client_id riêng. Dán toàn bộ nội dung `rclone.conf` vào secret `RCLONE_CONF`.
+`rclone config` → tạo remote tên **`gdrive`**, loại `drive`. **Lưu ý scope:** bot phải *thấy* các album đã có (vd. `album/17`) để tính số mới, nên **không dùng `drive.file`** (scope này chỉ thấy file do chính rclone tạo, sẽ khiến số album bị đếm lại từ 1). Dùng scope **`drive`** (toàn quyền Drive) và nên thu hẹp bằng `root_folder_id` = ID thư mục `Tlg` (khi đó đặt biến repo `DRIVE_ROOT` = `.`), hoặc dùng client_id riêng. Dán toàn bộ nội dung `rclone.conf` vào secret `RCLONE_CONF`.
 
 ### Thử nghiệm
-Actions → tg-dl → Run workflow → mode `selftest`: build tdl + kiểm tra sandbox mạng, không cần secret.
+Actions → tg-dl → Run workflow → mode `selftest` (không cần secret): build tdl, kiểm tra sandbox mạng, rồi chạy **E2E giả lập** (`test/e2e.sh`): tdl giả + Drive cục bộ, kiểm tra chia đơn lẻ/album, đánh số `N`, tên Unicode, NFD, đụng tên `_2`, dự phòng sub→main, thư mục tuỳ chọn, tin không có media, lỗi lạ. Worker có `worker/test.mjs` (`node worker/test.mjs`): kiểm tra chủ bot, nút Hủy, `/cd` một lần, nhóm link, chữ ký `/job-state`.

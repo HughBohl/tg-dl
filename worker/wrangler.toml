@@ -8,7 +8,7 @@ GH_REPO = "HughBohl/tg-dl"
 GH_WORKFLOW = "download.yml"
 DAILY_LIMIT = "30"
 MAX_PER_MSG = "60"
-DEFAULT_FOLDER = ""
+DRIVE_ROOT_NAME = "Tlg"
 
 [[kv_namespaces]]
 binding = "STATE"
