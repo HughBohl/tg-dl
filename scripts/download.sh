@@ -29,8 +29,8 @@ write_session main "${TDL_SESSION_MAIN:-}"
 unset TDL_SESSION_SUB TDL_SESSION_MAIN
 
 RC="$TMP/rclone.conf"
-if [[ -n "${RCLONE_CONF:-}" ]]; then printf '%s\n' "$RCLONE_CONF" > "$RC"; fi
-unset RCLONE_CONF
+if [[ -n "${CONF_RCLONE:-}" ]]; then printf '%s\n' "$CONF_RCLONE" > "$RC"; fi
+unset CONF_RCLONE
 
 case "$ACCOUNT" in
   sub)  ORDER=(sub) ;;

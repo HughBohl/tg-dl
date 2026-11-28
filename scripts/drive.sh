@@ -5,8 +5,8 @@ umask 077
 TMP="${RUNNER_TEMP:-/tmp}/tgdl"; mkdir -p "$TMP"; chmod 700 "$TMP"
 TG() { bash "$(dirname "$0")/tg.sh" "$1" || true; }
 RC="$TMP/rclone.conf"
-[[ -n "${RCLONE_CONF:-}" ]] && printf '%s\n' "$RCLONE_CONF" > "$RC"
-unset RCLONE_CONF
+[[ -n "${CONF_RCLONE:-}" ]] && printf '%s\n' "$CONF_RCLONE" > "$RC"
+unset CONF_RCLONE
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
   TG "⚠️ Chưa cấu hình Drive (secret RCLONE_CONF)."; exit 1
 fi
