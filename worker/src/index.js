@@ -1,4 +1,4 @@
-// tg-dl Worker: bot Telegram chỉ phục vụ OWNER_ID, xếp hàng việc tải và gọi GitHub Actions.
+// tg-dl Worker: bot Telegram chỉ phục vụ các ID trong OWNER_ID (danh sách cách nhau bởi dấu phẩy).
 // Secrets (đặt bằng dashboard/wrangler, KHÔNG để trong code): TG_BOT_TOKEN, OWNER_ID, GH_PAT
 // Vars: GH_REPO, GH_WORKFLOW, DAILY_LIMIT, MAX_PER_MSG, DEFAULT_FOLDER. KV binding: STATE
 
@@ -45,10 +45,39 @@ export default {
 };
 
 // ---------------- helpers ----------------
+function parseOwnerIds(raw) {
+  const parts = String(raw || "").split(",").map((x) => x.trim()).filter(Boolean);
+  for (const p of parts) {
+    if (!/^-?[0-9]{1,20}$/.test(p)) throw new Error("OWNER_ID không hợp lệ: mỗi mục phải là số, cách nhau bởi dấu phẩy (vd. 111,222)");
+  }
+  const seen = new Set();
+  const out = [];
+  for (const p of parts) {
+    if (!seen.has(p)) { seen.add(p); out.push(p); }
+  }
+  return out;
+}
+
+function ownerIds(env) {
+  return parseOwnerIds(env.OWNER_ID);
+}
+
+function firstOwner(env) {
+  try { return ownerIds(env)[0] || ""; } catch { return ""; }
+}
+
+function isOwner(env, id) {
+  try { return ownerIds(env).includes(String(id ?? "")); } catch { return false; }
+}
+
 function configured(env) {
   const miss = [];
   if (!env.TG_BOT_TOKEN) miss.push("TG_BOT_TOKEN");
-  if (!env.OWNER_ID) miss.push("OWNER_ID");
+  try {
+    if (!ownerIds(env).length) miss.push("OWNER_ID");
+  } catch {
+    miss.push("OWNER_ID");
+  }
   if (!env.GH_PAT) miss.push("GH_PAT");
   return miss;
 }
@@ -80,7 +109,17 @@ async function tg(env, method, body) {
   if (!r.ok) console.error("tg", method, r.status);
   return r;
 }
-const say = (env, text) => tg(env, "sendMessage", { chat_id: env.OWNER_ID, text: String(text).slice(0, 4000), disable_web_page_preview: true });
+function say(env, text, chatId) {
+  let owners;
+  try { owners = ownerIds(env); } catch { owners = []; }
+  let dest = (chatId != null && String(chatId) !== "") ? String(chatId) : (owners[0] || "");
+  if (!dest) return Promise.resolve(null);
+  if (owners.length && !owners.includes(dest)) {
+    console.warn("chat_id không nằm trong OWNER_ID, bỏ qua gửi tin");
+    return Promise.resolve(null);
+  }
+  return tg(env, "sendMessage", { chat_id: dest, text: String(text).slice(0, 4000), disable_web_page_preview: true });
+}
 
 async function gh(env, path, init = {}) {
   return fetch(`https://api.github.com/repos/${env.GH_REPO}${path}`, {
@@ -147,6 +186,10 @@ const newJobId = () => `j${Date.now().toString(36)}${Math.random().toString(36).
 
 // ---------------- routes ----------------
 async function setup(req, env) {
+  let owners;
+  try { owners = ownerIds(env); } catch (e) {
+    return new Response(e.message, { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
   const miss = configured(env).filter((k) => k !== "GH_PAT");
   if (miss.length) return new Response(`Thiếu secret: ${miss.join(", ")}`, { status: 503 });
   // chống spam: tối đa 1 lần/phút
@@ -161,27 +204,29 @@ async function setup(req, env) {
     max_connections: 5,
   });
   const j1 = await r1.json().catch(() => ({}));
-  await tg(env, "setMyCommands", {
-    commands: [
-      ["folder", "Xem thư mục đang lưu"], ["cd", "Đổi thư mục"], ["mkdir", "Tạo thư mục"],
-      ["ls", "Liệt kê thư mục"], ["main", "Tải bằng tài khoản chính"], ["status", "Trạng thái"],
-      ["cancel", "Hủy việc đang chạy"], ["help", "Trợ giúp"],
-    ].map(([command, description]) => ({ command, description })),
-    scope: { type: "chat", chat_id: Number(env.OWNER_ID) },
-  });
+  const commands = [
+    ["folder", "Xem thư mục đang lưu"], ["cd", "Đổi thư mục"], ["mkdir", "Tạo thư mục"],
+    ["ls", "Liệt kê thư mục"], ["main", "Tải bằng tài khoản chính"], ["status", "Trạng thái"],
+    ["cancel", "Hủy việc đang chạy"], ["help", "Trợ giúp"],
+  ].map(([command, description]) => ({ command, description }));
+  for (const id of owners) {
+    await tg(env, "setMyCommands", { commands, scope: { type: "chat", chat_id: Number(id) } });
+  }
   return new Response(j1.ok ? "Webhook đã đặt xong ✅" : `setWebhook lỗi: ${j1.description || r1.status}`,
     { status: j1.ok ? 200 : 502, headers: { "content-type": "text/plain; charset=utf-8" } });
 }
 
 async function webhook(req, env, ctx) {
-  if (!env.TG_BOT_TOKEN || !env.OWNER_ID) return new Response("not configured", { status: 503 });
+  if (!env.TG_BOT_TOKEN) return new Response("not configured", { status: 503 });
+  try { if (!ownerIds(env).length) return new Response("not configured", { status: 503 }); }
+  catch { return new Response("not configured", { status: 503 }); }
   const got = req.headers.get("x-telegram-bot-api-secret-token") || "";
   if (!safeEq(got, await webhookSecret(env))) return new Response("forbidden", { status: 403 });
   let upd;
   try { upd = await req.json(); } catch { return new Response("ok"); }
   const msg = upd && upd.message;
-  // Chỉ chủ bot, chỉ chat riêng; người khác: im lặng hoàn toàn.
-  if (!msg || !msg.from || String(msg.from.id) !== String(env.OWNER_ID) || !msg.chat || msg.chat.type !== "private") {
+  // Chỉ các ID trong OWNER_ID, chỉ chat riêng; người khác: im lặng hoàn toàn.
+  if (!msg || !msg.from || !isOwner(env, msg.from.id) || !msg.chat || msg.chat.type !== "private") {
     return new Response("ok");
   }
   if (typeof upd.update_id === "number") {
@@ -189,55 +234,57 @@ async function webhook(req, env, ctx) {
     if (await env.STATE.get(k)) return new Response("ok"); // Telegram gửi lặp
     await env.STATE.put(k, "1", { expirationTtl: 86400 });
   }
-  ctx.waitUntil(handle(env, msg).catch(async (e) => {
+  const chatId = String(msg.chat.id);
+  ctx.waitUntil(handle(env, msg, chatId).catch(async (e) => {
     console.error("handle", e && e.message);
-    await say(env, `⚠️ Lỗi: ${e && e.message ? e.message : "không rõ"}`).catch(() => {});
+    await say(env, `⚠️ Lỗi: ${e && e.message ? e.message : "không rõ"}`, chatId).catch(() => {});
   }));
   return new Response("ok");
 }
 
-async function handle(env, msg) {
+async function handle(env, msg, chatId) {
   const text = String(msg.text || msg.caption || "").trim();
   if (!text) return;
+  const reply = (t) => say(env, t, chatId);
   const miss = configured(env);
   const [cmdRaw, ...rest] = text.split(/\s+/);
   const cmd = cmdRaw.startsWith("/") ? cmdRaw.slice(1).split("@")[0].toLowerCase() : "";
   const arg = text.slice(cmdRaw.length).trim();
 
   switch (cmd) {
-    case "start": case "help": return say(env, HELP);
-    case "folder": return say(env, `📁 Đang lưu vào: ${await shownFolder(env)}`);
+    case "start": case "help": return reply(HELP);
+    case "folder": return reply(`📁 Đang lưu vào: ${await shownFolder(env)}`);
     case "cd": {
       const cur = await curFolder(env);
       const next = resolvePath(cur, arg);
       await env.STATE.put("folder", next);
-      return say(env, `📁 Đã đổi sang: ${await shownFolder(env)}\n(Thư mục sẽ tự được tạo khi tải file đầu tiên.)`);
+      return reply(`📁 Đã đổi sang: ${await shownFolder(env)}\n(Thư mục sẽ tự được tạo khi tải file đầu tiên.)`);
     }
     case "mkdir": {
-      if (!arg) return say(env, "Dùng: /mkdir <tên>");
+      if (!arg) return reply("Dùng: /mkdir <tên>");
       const p = resolvePath(await curFolder(env), arg);
-      if (miss.length) return say(env, `⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
-      return driveOp(env, "mkdir", p);
+      if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
+      return driveOp(env, "mkdir", p, chatId);
     }
     case "ls": {
       const p = arg ? resolvePath(await curFolder(env), arg) : await curFolder(env);
-      if (miss.length) return say(env, `⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
-      return driveOp(env, "ls", p);
+      if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
+      return driveOp(env, "ls", p, chatId);
     }
-    case "status": return status(env);
-    case "cancel": return cancel(env);
+    case "status": return status(env, chatId);
+    case "cancel": return cancel(env, chatId);
     case "main": case "sub": case "force": case "": break;
-    default: return say(env, "Lệnh không rõ. Gõ /help.");
+    default: return reply("Lệnh không rõ. Gõ /help.");
   }
 
   // ---- tải ----
   const account = cmd === "main" ? "main" : cmd === "sub" ? "sub" : "auto";
   let links;
-  try { links = extractLinks(text); } catch (e) { return say(env, `❌ ${e.message}`); }
-  if (!links.length) return say(env, "Không thấy link t.me hợp lệ. Gõ /help.");
+  try { links = extractLinks(text); } catch (e) { return reply(`❌ ${e.message}`); }
+  if (!links.length) return reply("Không thấy link t.me hợp lệ. Gõ /help.");
   const maxPer = parseInt(env.MAX_PER_MSG || "60", 10);
-  if (links.length > maxPer) return say(env, `❌ Quá nhiều link (${links.length}), tối đa ${maxPer} mỗi lần.`);
-  if (miss.length) return say(env, `⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
+  if (links.length > maxPer) return reply(`❌ Quá nhiều link (${links.length}), tối đa ${maxPer} mỗi lần.`);
+  if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
 
   // chống trùng (7 ngày) trừ khi /force
   let skipped = [];
@@ -246,22 +293,22 @@ async function handle(env, msg) {
     for (const l of links) ((await env.STATE.get(`seen:${l}`)) ? skipped : fresh).push(l);
     links = fresh;
   }
-  if (!links.length) return say(env, `⏭ Tất cả ${skipped.length} link đã gửi trong 7 ngày qua. Dùng /force <link> để tải lại.`);
+  if (!links.length) return reply(`⏭ Tất cả ${skipped.length} link đã gửi trong 7 ngày qua. Dùng /force <link> để tải lại.`);
 
   // giới hạn mỗi ngày
   const dk = `count:${today()}`;
   const used = parseInt((await env.STATE.get(dk)) || "0", 10);
   if (used + links.length > limit(env)) {
-    return say(env, `🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${links.length}.`);
+    return reply(`🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${links.length}.`);
   }
   await env.STATE.put(dk, String(used + links.length), { expirationTtl: 3 * 86400 });
   for (const l of links) await env.STATE.put(`seen:${l}`, "1", { expirationTtl: 7 * 86400 });
 
-  const job = { job_id: newJobId(), links, account, folder: await curFolder(env), created: Date.now(), attempts: 0 };
+  const job = { job_id: newJobId(), links, account, folder: await curFolder(env), chat_id: String(chatId), created: Date.now(), attempts: 0 };
   const q = await getJSON(env, "queue", []);
   q.push(job);
   await putJSON(env, "queue", q);
-  await say(env, `📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account}) → ${await shownFolder(env)}` +
+  await reply(`📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account}) → ${await shownFolder(env)}` +
     (skipped.length ? `\n⏭ Bỏ qua ${skipped.length} link trùng (dùng /force để tải lại).` : "") +
     (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : ""));
   await pump(env);
@@ -277,13 +324,14 @@ async function shownFolder(env) {
   return `Drive/<gốc>${f ? "/" + f : ""}`;
 }
 
-async function driveOp(env, op, path) {
+async function driveOp(env, op, path, chatId) {
+  const dest = String(chatId || firstOwner(env));
   const r = await gh(env, `/actions/workflows/${env.GH_WORKFLOW}/dispatches`, {
     method: "POST",
-    body: JSON.stringify({ ref: "main", inputs: { mode: "drive", op, path, chat_id: String(env.OWNER_ID), job_id: newJobId() } }),
+    body: JSON.stringify({ ref: "main", inputs: { mode: "drive", op, path, chat_id: dest, job_id: newJobId() } }),
   });
-  if (r.status !== 204) return say(env, `❌ Không gọi được GitHub (HTTP ${r.status}). Kiểm tra GH_PAT.`);
-  return say(env, op === "ls" ? "🔎 Đang lấy danh sách thư mục… (khoảng 30–60 giây)" : "🛠 Đang tạo thư mục… (khoảng 30–60 giây)");
+  if (r.status !== 204) return say(env, `❌ Không gọi được GitHub (HTTP ${r.status}). Kiểm tra GH_PAT.`, dest);
+  return say(env, op === "ls" ? "🔎 Đang lấy danh sách thư mục… (khoảng 30–60 giây)" : "🛠 Đang tạo thư mục… (khoảng 30–60 giây)", dest);
 }
 
 async function activeRuns(env) {
@@ -312,7 +360,7 @@ async function pump(env) {
       ref: "main",
       inputs: {
         mode: "download", links: JSON.stringify(job.links), account: job.account,
-        folder: job.folder, chat_id: String(env.OWNER_ID), job_id: job.job_id,
+        folder: job.folder, chat_id: String(job.chat_id || firstOwner(env)), job_id: job.job_id,
       },
     }),
   });
@@ -325,12 +373,12 @@ async function pump(env) {
   job.attempts = (job.attempts || 0) + 1;
   if (job.attempts >= 3) {
     q.shift();
-    await say(env, `❌ Job ${job.job_id}: GitHub từ chối 3 lần (HTTP ${r.status}), đã bỏ. Kiểm tra GH_PAT/repo.`);
+    await say(env, `❌ Job ${job.job_id}: GitHub từ chối 3 lần (HTTP ${r.status}), đã bỏ. Kiểm tra GH_PAT/repo.`, job.chat_id || firstOwner(env));
   }
   await putJSON(env, "queue", q);
 }
 
-async function status(env) {
+async function status(env, chatId) {
   const q = await getJSON(env, "queue", []);
   const used = parseInt((await env.STATE.get(`count:${today()}`)) || "0", 10);
   const miss = configured(env);
@@ -347,10 +395,10 @@ async function status(env) {
     `⏳ Hàng chờ: ${q.length} job${q.length ? " (" + q.map((j) => `${j.job_id}:${j.links.length}`).join(", ") + ")" : ""}`,
     `🏃 Đang chạy:\n${runs}`,
     miss.length ? `⚠️ Thiếu secret: ${miss.join(", ")}` : "",
-  ].filter(Boolean).join("\n"));
+  ].filter(Boolean).join("\n"), chatId);
 }
 
-async function cancel(env) {
+async function cancel(env, chatId) {
   const q = await getJSON(env, "queue", []);
   await putJSON(env, "queue", []);
   await env.STATE.delete("active");
@@ -363,7 +411,7 @@ async function cancel(env) {
       }
     } catch (e) { err = e.message; }
   }
-  return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`);
+  return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { extractLinks, resolvePath, cleanPath };
+export { extractLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner };
