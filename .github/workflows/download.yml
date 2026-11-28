@@ -195,7 +195,7 @@ jobs:
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          bash scripts/tg.sh "❌ Job ${JOB_ID:-?} lỗi giữa chừng. Xem log: ${RUN_URL}" || true
+          [ -f "$RUNNER_TEMP/notified" ] || bash scripts/tg.sh "❌ Job ${JOB_ID:-?} lỗi giữa chừng. Xem log: ${RUN_URL}" || true
       - name: Báo hủy
         if: cancelled()
         run: |
@@ -234,6 +234,6 @@ jobs:
         run: bash scripts/drive.sh
       - if: failure()
         run: |
-          bash scripts/tg.sh "❌ Thao tác Drive lỗi (job ${JOB_ID:-?})." || true
+          [ -f "$RUNNER_TEMP/notified" ] || bash scripts/tg.sh "❌ Thao tác Drive lỗi (job ${JOB_ID:-?})." || true
       - if: always()
         run: bash scripts/cleanup.sh || true

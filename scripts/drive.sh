@@ -8,7 +8,7 @@ RC="$TMP/rclone.conf"
 [[ -n "${CONF_RCLONE:-}" ]] && printf '%s\n' "$CONF_RCLONE" > "$RC"
 unset CONF_RCLONE
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
-  TG "⚠️ Chưa cấu hình Drive (secret RCLONE_CONF)."; exit 1
+  TG "⚠️ Chưa cấu hình Drive (secret RCLONE_CONF)."; touch "${RUNNER_TEMP:-/tmp}/notified"; exit 1
 fi
 RCL=(rclone --config "$RC" --retries 2 --timeout 2m --contimeout 30s)
 T="gdrive:${DRIVE_ROOT}${DPATH:+/$DPATH}"

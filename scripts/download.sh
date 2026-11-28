@@ -40,11 +40,11 @@ esac
 avail=(); for a in "${ORDER[@]}"; do [[ -n "${HAS[$a]:-}" ]] && avail+=("$a"); done
 if (( ${#avail[@]} == 0 )); then
   TG "⚠️ Job ${JOB_ID}: chưa có session Telegram cho tài khoản '${ACCOUNT}' (secret TDL_SESSION_SUB/TDL_SESSION_MAIN). Chưa tải gì."
-  exit 1
+  touch "${RUNNER_TEMP:-/tmp}/notified"; exit 1
 fi
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
   TG "⚠️ Job ${JOB_ID}: chưa cấu hình Drive (secret RCLONE_CONF với remote tên 'gdrive'). Chưa tải gì."
-  exit 1
+  touch "${RUNNER_TEMP:-/tmp}/notified"; exit 1
 fi
 RCL=(rclone --config "$RC" --retries 3 --low-level-retries 10 --timeout 10m --contimeout 30s)
 
