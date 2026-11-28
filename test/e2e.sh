@@ -22,7 +22,7 @@ run() { # run <mô tả> <links_json> <account> <group> <folder> -> in mã thoá
   out="$(RUNNER_TEMP="$BASE/run$n" GITHUB_WORKSPACE="$BASE" JOB_ID="e2e$n" CHAT_ID="" LINKS="$2" ACCOUNT="$3" GROUP="$4" FOLDER="$5" \
     DRIVE_ROOT=Tlg DL_DELAY=0s TDL_SESSION_SUB="$SESS" TDL_SESSION_MAIN="$SESS" CONF_RCLONE="$(cat "$BASE/rclone.conf")" \
     bash "$ROOT/scripts/download.sh" 2>&1)"; rc=$?
-  echo "--- [$n] $1 (rc=$rc)"; echo "$out" | tail -3
+  echo "--- [$n] $1 (rc=$rc)"; echo "$out" | tail -6
   LAST_RC=$rc
 }
 expect() { # expect <điều kiện mô tả> <lệnh test>

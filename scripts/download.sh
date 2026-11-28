@@ -123,7 +123,7 @@ for ((i=0; i<N; i++)); do
   link="${L[$i]}"; n=$((i+1))
   if [[ -f "$TMP/cancelled" ]] || check_cancel; then CANCELED=1; break; fi
 
-  free_kb=$(df --output=avail -k "$WORK" | tail -1)
+  free_kb=$(sudo df --output=avail -k "$WORK" | tail -1)
   if (( free_kb < 3*1024*1024 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: máy chạy hết dung lượng"); continue; fi
 
   d="$WORK/l$n"; done_ok=""; reason=""
