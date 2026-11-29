@@ -326,4 +326,10 @@ await report({ job_id: "jfin1", folder: "album/18", kind: "album", items: [{ lin
 clear(); await post(msg(111, "https://t.me/c/555555/1001"));
 assert.match(sent()[0].body.text, /Đã tải và lưu tại album 18/);
 
+// bản ghi cũ (backfill) không rõ thư mục
+await reset(); await env.STATE.delete("active");
+await env.STATE.put("done:u/oldchan/4321", JSON.stringify({ f: "", k: "album", d: Date.UTC(2026, 10, 29, 2), j: "jold" }));
+clear(); await post(msg(111, "https://t.me/OldChan/4321"));
+assert.match(sent()[0].body.text, /Đã tải và lưu \(không rõ thư mục\) \(29\/11\/2026\) – bạn có muốn tải mới không\?/);
+
 console.log("tests ok");

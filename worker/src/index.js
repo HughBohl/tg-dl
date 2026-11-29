@@ -517,7 +517,7 @@ async function askDup(env, chatId, { links, dups, account, group, note }) {
   let text;
   if (links.length === 1) {
     const { rec } = dups[0];
-    text = `📂 Đã tải và lưu tại ${prettyFolder(rec.f)}${rec.d ? ` (${fmtDate(rec.d)})` : ""} – bạn có muốn tải mới không?\n${shortLink(dups[0].link)}\n\n✅ Có = tải lại vào album mới\n❌ Không = bỏ qua`;
+    text = `📂 Đã tải và lưu ${rec.f ? `tại ${prettyFolder(rec.f)}` : "(không rõ thư mục)"}${rec.d ? ` (${fmtDate(rec.d)})` : ""} – bạn có muốn tải mới không?\n${shortLink(dups[0].link)}\n\n✅ Có = tải lại vào album mới\n❌ Không = bỏ qua`;
   } else {
     text = `📂 ${dups.length}/${links.length} link đã được tải trước đây:\n${lines.join("\n")}\n\nBạn có muốn tải mới không?\n` +
       `✅ Có = tải cả ${links.length} link vào 1 album mới\n❌ Không = ${rest > 0 ? `chỉ tải ${rest} link chưa tải${rest > 1 ? " (vào 1 album mới)" : ""}` : "bỏ qua, không tải gì"}`;
