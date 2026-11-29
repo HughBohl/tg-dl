@@ -9,4 +9,4 @@ echo "${PIN_RCLONE_SHA256}  $tmp/$f" | sha256sum -c -
 unzip -q "$tmp/$f" -d "$tmp"
 sudo install -m 755 "$tmp/rclone-${PIN_RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
 rm -rf "$tmp"
-rclone version | head -1
+rclone version | awk 'NR==1'

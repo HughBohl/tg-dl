@@ -106,7 +106,7 @@ monitor() { # monitor <thư mục tdl> <log> <chỉ số link> <số file đã c
     sleep 2
     local nf cur pct
     nf="$(sudo find "$dir" -type f ! -name '*.tmp' 2>/dev/null | wc -l)"
-    cur="$(sudo find "$dir" -type f -name '*.tmp' -printf '%T@ %f\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- | sed 's/\.tmp$//')"
+    cur="$(sudo find "$dir" -type f -name '*.tmp' -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk 'NR==1' | cut -d' ' -f2- | sed 's/\.tmp$//')"
     pct="$(tdl_pct "$log")"
     FILES_DONE=$(( base + nf )); CUR_NAME="$cur"; CUR_PCT="${pct%%.*}"; CUR_PCT="${CUR_PCT:-0}"
     (( CUR_PCT > 100 )) && CUR_PCT=100
