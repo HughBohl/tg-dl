@@ -86,6 +86,16 @@ expect "không tạo thư mục mới" '[[ "$(dirs | wc -l)" == "$before" ]]'
 run "lỗi tdl lạ" "$(L 6)" auto false ""
 expect "rc!=0" '[[ $LAST_RC -ne 0 ]]'
 
+# 9b) abNN: tải tất cả vào album/42 (chưa có -> tạo), rồi tải lại đúng link đó vào album có sẵn -> file trùng tên thêm _2
+run "ab42 album chưa có" "$(L 5 2)" auto true "album/42"
+expect "rc=0" '[[ $LAST_RC -eq 0 ]]'
+expect "album/42 được tạo với 4 file" '[[ $(cnt album/42) -eq 4 ]]'
+run "ab42 tải lại (trùng)" "$(L 5 2)" auto true "album/42"
+expect "album/42 có 8 file, không ghi đè" '[[ $(cnt album/42) -eq 8 ]]'
+expect "file trùng được thêm _2" '[[ -n "$(find "$FD/Tlg/album/42" -name "*clip_2.mp4")" && -n "$(find "$FD/Tlg/album/42" -name "*a_2.jpg")" ]]'
+expect "album/18 không bị đụng" '[[ $(cnt album/18) -eq 3 ]]'
+expect "album khác không bị tạo thêm" '[[ ! -d "$FD/Tlg/album/21" && ! -d "$FD/Tlg/album/42/42" ]]'
+
 # 10) báo cáo thư mục cho Worker (chữ ký đúng, link -> thư mục, tin cùng album)
 rep() { jq -r "$2" "$REPORTS/e2e$1.json" 2>/dev/null; }
 expect "job1 báo: đơn lẻ" '[[ "$(rep 1 .kind)" == single && "$(rep 1 .folder)" == "đơn lẻ" ]]'
@@ -93,6 +103,7 @@ expect "job3 báo: album/18 + 3 tin (2,21,22)" '[[ "$(rep 3 .folder)" == "album/
 expect "job4 (link 3 không media) chỉ báo link 5" '[[ "$(rep 4 ".items|length")" == 1 && "$(rep 4 ".items[0].link")" == "https://t.me/c/123456/5" ]]'
 expect "job5 báo album/20 với 3 link" '[[ "$(rep 5 .folder)" == "album/20" && "$(rep 5 ".items|length")" == 3 ]]'
 expect "thư mục tuỳ chọn được báo là custom" '[[ "$(rep 8 .kind)" == custom && "$(rep 8 .folder)" == "album/17" ]]'
+expect "ab42 báo album/42 (custom) kèm tin cùng album" '[[ "$(rep 12 .folder)" == "album/42" && "$(rep 12 .kind)" == custom && "$(rep 12 "[.items[1].pairs[].m]|sort|join(\",\")")" == "2,21,22" ]]'
 expect "job lỗi/không media không báo gì" '[[ ! -e "$REPORTS/e2e10.json" && ! -e "$REPORTS/e2e11.json" ]]'
 # bộ đọc % tiến độ: lấy % của tracker đang chạy (khung go-pretty), bỏ qua "done!"
 source "$ROOT/scripts/lib.sh"

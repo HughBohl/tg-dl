@@ -15,19 +15,25 @@ const root = (env) => (env.DRIVE_ROOT_NAME || "Tlg");
 
 const HELP = `🤖 tg-dl – tải media Telegram lên Drive (chỉ ảnh/video, không lưu văn bản)
 
-Gửi link tin nhắn. Nếu link đã từng tải, bot báo đã lưu ở đâu và hỏi bạn có muốn tải mới (vào album mới) không.
-Bot tự chia thư mục:
+Gửi link tin nhắn. Bot tự chia thư mục:
 • 1 link, tin chỉ có 1 ảnh/video → Tlg/đơn lẻ
 • 1 link, tin là album (nhiều ảnh/video) → Tlg/album/<số mới> (số lớn nhất + 1)
-• Nhiều link trong CÙNG 1 tin nhắn (cách nhau bằng dấu cách hoặc xuống dòng) → coi là 1 album, luôn vào Tlg/album/<số mới>
+• Nhiều link trong CÙNG 1 tin nhắn (cách nhau bằng dấu cách, xuống dòng hoặc dấu phẩy) → coi là 1 album, luôn vào Tlg/album/<số mới>
 • Khoảng link: https://t.me/c/123456/1521-1530 (tối đa ${MAX_RANGE} tin)
+
+📌 Chọn album ngay trong tin: thêm abNN (NN từ 1 đến 99999) cạnh link, vd:
+  https://t.me/c/123456/15 ab42   → tải TẤT CẢ link trong tin vào Tlg/album/42 (chưa có thì tạo)
+  Có abNN thì bot không hỏi gì thêm (kể cả link đã tải trước đây, tải lại vẫn được, trùng tên tự thêm _2). Chỉ dùng 1 abNN mỗi tin. Dùng được cùng /main, /sub, /force.
+
+Link đã tải trước đây (không có abNN): bot báo đã lưu ở album nào và hiện các lựa chọn, mỗi lựa chọn một dòng
+(tải tiếp link chưa tải vào album đó / tải tất cả vào album đó / tải tất cả vào album mới / Hủy). Nút chỉ dùng 1 lần, hết hạn sau 24 giờ.
 
 /main <link…>  – ép dùng tài khoản chính
 /sub <link…>   – chỉ dùng tài khoản phụ
-/force <link…> – tải luôn, không hỏi dù link đã tải trước đây
+/force <link…> – tải luôn theo cách tự chia, không hỏi dù link đã tải trước đây
 
 Chọn thư mục thủ công:
-/cd <đường dẫn> – CHỈ áp dụng cho lần tải kế tiếp (vd: /cd album/17 để thêm vào album 17), tính từ thư mục gốc
+/cd <đường dẫn> – CHỈ áp dụng cho lần tải kế tiếp (vd: /cd album/17), tính từ thư mục gốc; nếu tin có abNN thì abNN thắng
 /auto           – quay lại tự động (mặc định)
 /folder         – xem chế độ hiện tại
 /mkdir <tên>    – tạo thư mục (tính từ gốc, vd: /mkdir album/50)
@@ -390,8 +396,81 @@ function parseDupData(d) {
   return m && PID_RE.test(m[2]) ? { yes: m[1] === "y", pid: m[2] } : null;
 }
 
+// Vị trí lưu viết ngay trong tin: token "abNN" (không phân biệt hoa thường) đứng riêng, cách link bằng dấu cách/xuống dòng/dấu phẩy.
+// Trả {n} (0 = không có) hoặc {error}.
+function parseTarget(text) {
+  const toks = String(text || "").replace(LINK_RE, " ").split(/[\s,;]+/).filter(Boolean);
+  if (toks.length && toks[0].startsWith("/")) toks.shift(); // bỏ /main /sub /force
+  const nums = new Set();
+  for (const tok of toks) {
+    const m = /^ab(\d+)$/i.exec(tok);
+    if (!m) continue;
+    const n = parseInt(m[1], 10);
+    if (m[1].length > 5 || n < 1 || n > 99999) return { error: `Vị trí "${tok.slice(0, 20)}" không hợp lệ: dùng ab1 … ab99999 (vd: ab42).` };
+    nums.add(n);
+  }
+  if (nums.size > 1) return { error: `Tin có nhiều vị trí khác nhau (${[...nums].map((n) => "ab" + n).join(", ")}). Chỉ dùng một abNN mỗi tin.` };
+  return { n: nums.size ? [...nums][0] : 0 };
+}
+
+// Dữ liệu nút lựa chọn: p:<pid>:<mã>  (k<N> tải tiếp link chưa tải vào album N · t<N> tải tất cả vào album N · n tải tất cả vào album mới
+// · kn tải link chưa tải vào album mới · ts tải lại vào đơn lẻ · x hủy)
+function parseActData(d) {
+  const m = /^p:([a-z0-9]{8,16}):(k\d{1,5}|t\d{1,5}|n|kn|ts|x)$/.exec(String(d || ""));
+  return m ? { pid: m[1], code: m[2] } : null;
+}
+const albumOf = (f) => { const m = /^album\/(\d{1,5})$/i.exec(String(f || "").normalize("NFC")); return m ? parseInt(m[1], 10) : 0; };
+const isSingleRec = (rec) => rec && (rec.k === "single" || String(rec.f || "").normalize("NFC").toLowerCase() === "đơn lẻ");
+const NEWALB = "album mới (số lớn nhất + 1)";
+
+// Dựng câu hỏi + các nút (mỗi nút một dòng) khi có link đã tải và không chỉ định abNN. Không đoán: nhiều album khác nhau thì liệt kê từng cái.
+function buildChoice(links, dups) {
+  const dupSet = new Set(dups.map((x) => x.link));
+  const fresh = links.filter((l) => !dupSet.has(l));
+  const albums = [];
+  for (const { rec } of dups) { const n = albumOf(rec.f); if (n && !albums.includes(n)) albums.push(n); }
+  const others = dups.filter(({ rec }) => !albumOf(rec.f));
+  const rows = []; // [nhãn, mã]
+  let text;
+  const list = () => {
+    const l = dups.slice(0, 10).map(({ link, rec }) => `• ${shortLink(link)} → ${rec.f ? prettyFolder(rec.f) : "(không rõ thư mục)"}${rec.d ? ` (${fmtDate(rec.d)})` : ""}`);
+    if (dups.length > 10) l.push(`… và ${dups.length - 10} link khác`);
+    return l.join("\n");
+  };
+  if (links.length === 1) {                       // 1 link đã tải
+    const { link, rec } = dups[0];
+    const n = albumOf(rec.f);
+    text = `📂 Đã tải và lưu ${rec.f ? `tại ${prettyFolder(rec.f)}` : "(không rõ thư mục)"}${rec.d ? ` (${fmtDate(rec.d)})` : ""}.\n${shortLink(link)}\nBạn muốn làm gì?`;
+    if (n) rows.push([`Tải lại vào album ${n}`, `t${n}`]);
+    else if (isSingleRec(rec)) rows.push(["Tải lại vào đơn lẻ", "ts"]);
+    rows.push([`Tải lại vào ${NEWALB}`, "n"]);
+  } else if (albums.length === 1 && !others.length) {   // mọi link trùng nằm trong cùng 1 album
+    const n = albums[0];
+    text = dups.length === 1
+      ? `📂 Link ${shortLink(dups[0].link)} đã nằm trong album ${n}, chọn:`
+      : `📂 ${dups.length} link đã nằm trong album ${n}:\n${list()}\nChọn:`;
+    if (fresh.length) text += `\n(Chưa tải: ${fresh.length} link)`;
+    if (fresh.length) rows.push(["Tải tiếp link chưa tải vào album " + n, `k${n}`]);
+    rows.push([`${fresh.length ? "Tải tất cả" : "Tải lại tất cả"} vào album ${n}`, `t${n}`]);
+    rows.push([`${fresh.length ? "Tải tất cả" : "Tải lại tất cả"} vào ${NEWALB}`, "n"]);
+  } else {                                        // trùng ở nhiều nơi khác nhau: liệt kê, mỗi album một lựa chọn
+    text = `📂 ${dups.length}/${links.length} link đã tải trước đây, nằm ở nhiều nơi khác nhau:\n${list()}\n` +
+      (fresh.length ? `Chưa tải: ${fresh.length} link.\n` : "") + "Bot không tự đoán – chọn nơi lưu:";
+    if (fresh.length) {
+      for (const n of albums.slice(0, 4)) rows.push([`Tải link chưa tải vào album ${n}`, `k${n}`]);
+      if (!albums.length) rows.push([`Tải link chưa tải vào ${NEWALB}`, "kn"]);
+    }
+    rows.push([`Tải tất cả vào ${NEWALB}`, "n"]);
+    text += "\n(Mẹo: thêm ab<số> vào tin, vd ab16, để chỉ định album.)";
+  }
+  rows.push(["❌ Hủy", "x"]);
+  return { text, rows, fresh, codes: rows.map((r) => r[1]) };
+}
+
 async function onCallback(env, cb, chatId) {
   const answer = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text }).catch(() => {});
+  const act = parseActData(cb.data);
+  if (act) return onActCallback(env, cb, chatId, act, answer);
   const dup = parseDupData(cb.data);
   if (dup) return onDupCallback(env, cb, chatId, dup, answer);
   const jobId = parseCancelData(cb.data);
@@ -406,6 +485,40 @@ async function onCallback(env, cb, chatId) {
   if (res === "running" && cb.message) {
     await editStatus(env, chatId, String(cb.message.message_id), `⏹ Đang hủy job ${jobId}… (xóa file đã tải, chưa upload gì thêm)`);
   }
+}
+
+// Bấm một lựa chọn trên câu hỏi "link đã tải". Dùng 1 lần, hết hạn sau 24 giờ, chỉ chủ bot.
+async function onActCallback(env, cb, chatId, { pid, code }, answer) {
+  if (configured(env).length) return answer("Bot chưa cấu hình xong.");
+  const msgId = cb.message ? String(cb.message.message_id) : "";
+  if (await env.STATE.get(`claimed:${pid}`)) return answer("Bạn đã chọn rồi.");
+  const p = await getJSON(env, `pending:${pid}`, null);
+  if (!p || p.v !== 2) {
+    await answer("Yêu cầu này đã hết hạn.");
+    await editStatus(env, chatId, msgId, "⌛ Yêu cầu này đã hết hạn (quá 24 giờ). Hãy gửi lại link nếu vẫn muốn tải.");
+    return;
+  }
+  if (String(p.chat_id) !== String(chatId) || (p.msg_id && msgId && String(p.msg_id) !== msgId) || !p.codes.includes(code)) return answer("Nút không hợp lệ.");
+  await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
+  await env.STATE.delete(`pending:${pid}`);
+  if (code === "x") {
+    await answer("Đã hủy.");
+    await editStatus(env, chatId, msgId, "❌ Đã hủy, không tải gì.");
+    return;
+  }
+  const dupSet = new Set(p.dups);
+  const fresh = p.links.filter((l) => !dupSet.has(l));
+  const kind = code[0];
+  let links = p.links, folder, group = true, note;
+  if (code === "n") { folder = ""; note = `🔁 Tải ${links.length} link vào album mới.`; }
+  else if (code === "ts") { folder = ""; group = false; note = "🔁 Tải lại vào đơn lẻ."; }
+  else if (code === "kn") { links = fresh; folder = ""; note = `⏭ Bỏ qua ${p.dups.length} link đã tải, tải ${links.length} link chưa tải vào album mới.`; }
+  else if (kind === "k") { links = fresh; folder = `album/${parseInt(code.slice(1), 10)}`; note = `⏭ Bỏ qua ${p.dups.length} link đã tải, tải ${links.length} link chưa tải vào album ${code.slice(1)}.`; }
+  else { folder = `album/${parseInt(code.slice(1), 10)}`; note = `🔁 Tải ${links.length} link vào album ${code.slice(1)} (file trùng tên tự thêm _2).`; }
+  if (!links.length) { await answer("Không còn link nào để tải."); await editStatus(env, chatId, msgId, "⏭ Không còn link nào để tải."); return; }
+  await answer("Đang xếp hàng…");
+  const r = await enqueue(env, { chatId, links, account: p.account, group, folder, jobId: `j${pid}`, reuseMsgId: msgId, note });
+  if (!r.ok) await editStatus(env, chatId, msgId, r.text);
 }
 
 // Bấm ✅ Có / ❌ Không trên câu hỏi "link đã tải, tải mới không?". Dùng 1 lần, hết hạn sau 24 giờ.
@@ -488,7 +601,12 @@ async function handle(env, msg, chatId) {
   if (links.length > maxPer) return reply(`❌ Quá nhiều link (${links.length}), tối đa ${maxPer} mỗi lần.`);
   if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
 
-  // Link đang xếp hàng/đang tải thì không nhận lại; link đã tải xong thì hỏi lại (trừ khi /force).
+  // Vị trí lưu ghi ngay trong tin (abNN): tải TẤT CẢ vào album đó, không hỏi gì về link đã tải.
+  const tgt = parseTarget(text);
+  if (tgt.error) return reply(`❌ ${tgt.error}`);
+  const target = tgt.n ? `album/${tgt.n}` : "";
+
+  // Link đang xếp hàng/đang tải thì không nhận lại (trừ /force); link đã tải xong thì hỏi (trừ /force hoặc có abNN).
   let note = "";
   if (cmd !== "force") {
     const busy = await inflightMap(env);
@@ -499,34 +617,26 @@ async function handle(env, msg, chatId) {
       if (!links.length) return reply(`⏳ ${busyLinks.length === 1 ? "Link này" : `Cả ${busyLinks.length} link này`} đang trong hàng chờ/đang tải (job ${jobs}). Chờ job xong rồi gửi lại nếu cần.`);
       note = `⏳ Bỏ qua ${busyLinks.length} link đang trong hàng chờ/đang tải (job ${jobs}).`;
     }
-    const recs = await Promise.all(links.map(async (l) => [l, await getJSON(env, doneKey(linkKey(l)), null)]));
-    const dups = recs.filter(([, r]) => r).map(([l, r]) => ({ link: l, rec: r }));
-    if (dups.length) return askDup(env, chatId, { links, dups, account, group: plan.group, note });
+    if (!target) {
+      const recs = await Promise.all(links.map(async (l) => [l, await getJSON(env, doneKey(linkKey(l)), null)]));
+      const dups = recs.filter(([, r]) => r).map(([l, r]) => ({ link: l, rec: r }));
+      if (dups.length) return askChoice(env, chatId, { links, dups, account, note });
+    }
   }
-  const r = await enqueue(env, { chatId, links, account, group: plan.group, note });
+  if (target) note = (note ? note + "\n" : "") + `📌 Theo ab${tgt.n}: tải tất cả vào album ${tgt.n}.`;
+  const r = await enqueue(env, { chatId, links, account, group: plan.group || !!target, folder: target || undefined, note });
   if (!r.ok) return reply(r.text);
 }
 
-// Hỏi người dùng có muốn tải lại link đã tải không (nút ✅ Có / ❌ Không, hết hạn sau 24 giờ).
-async function askDup(env, chatId, { links, dups, account, group, note }) {
+// Hỏi nơi lưu khi có link đã tải: mỗi lựa chọn một dòng, hết hạn sau 24 giờ.
+async function askChoice(env, chatId, { links, dups, account, note }) {
   const pid = newPid();
-  const rest = links.length - dups.length;
-  const lines = dups.slice(0, 10).map(({ link, rec }) =>
-    `• ${shortLink(link)} → ${prettyFolder(rec.f)}${rec.d ? ` (${fmtDate(rec.d)})` : ""}`);
-  if (dups.length > 10) lines.push(`… và ${dups.length - 10} link khác`);
-  let text;
-  if (links.length === 1) {
-    const { rec } = dups[0];
-    text = `📂 Đã tải và lưu ${rec.f ? `tại ${prettyFolder(rec.f)}` : "(không rõ thư mục)"}${rec.d ? ` (${fmtDate(rec.d)})` : ""} – bạn có muốn tải mới không?\n${shortLink(dups[0].link)}\n\n✅ Có = tải lại vào album mới\n❌ Không = bỏ qua`;
-  } else {
-    text = `📂 ${dups.length}/${links.length} link đã được tải trước đây:\n${lines.join("\n")}\n\nBạn có muốn tải mới không?\n` +
-      `✅ Có = tải cả ${links.length} link vào 1 album mới\n❌ Không = ${rest > 0 ? `chỉ tải ${rest} link chưa tải${rest > 1 ? " (vào 1 album mới)" : ""}` : "bỏ qua, không tải gì"}`;
-  }
+  const ch = buildChoice(links, dups);
+  const kb = { inline_keyboard: ch.rows.map(([label, code]) => [{ text: label, callback_data: `p:${pid}:${code}` }]) };
+  let text = ch.text;
   if (note) text += `\n${note}`;
-  const kb = { inline_keyboard: [[{ text: "✅ Có", callback_data: `y:${pid}` }, { text: "❌ Không", callback_data: `n:${pid}` }]] };
-  // Lưu yêu cầu trước khi gửi để nút bấm được ngay.
-  const entry = { chat_id: chatId, links, dups: dups.map((x) => x.link), account, group, msg_id: "", created: Date.now() };
-  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: PENDING_TTL });
+  const entry = { v: 2, chat_id: chatId, links, dups: dups.map((x) => x.link), codes: ch.codes, account, msg_id: "", created: Date.now() };
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: PENDING_TTL }); // lưu trước khi gửi để nút bấm được ngay
   const r = await tg(env, "sendMessage", { chat_id: String(chatId), text: text.slice(0, 4000), reply_markup: kb, disable_web_page_preview: true });
   const j = await r.json().catch(() => ({}));
   const mid = j && j.result && j.result.message_id ? String(j.result.message_id) : "";
@@ -553,7 +663,7 @@ async function inflightMap(env) {
 }
 
 // Xếp 1 job vào hàng chờ (giới hạn ngày, thư mục /cd một lần, tin trạng thái có nút Hủy) rồi chạy nếu rảnh.
-async function enqueue(env, { chatId, links, account, group, jobId, reuseMsgId, note }) {
+async function enqueue(env, { chatId, links, account, group, folder, jobId, reuseMsgId, note }) {
   const id = jobId || newJobId();
   const q = await getJSON(env, "queue", []);
   const act = await getJSON(env, "active", null);
@@ -565,8 +675,13 @@ async function enqueue(env, { chatId, links, account, group, jobId, reuseMsgId, 
   }
   await env.STATE.put(dk, String(used + links.length), { expirationTtl: 3 * 86400 });
 
-  const dest = (await env.STATE.get("dest")) || "";
+  // folder !== undefined: nơi lưu do người dùng chọn rõ (abNN / nút) -> thắng /cd; "" = tự chia (album mới / đơn lẻ).
+  let dest = (await env.STATE.get("dest")) || "";
   if (dest) await env.STATE.delete("dest"); // /cd chỉ áp dụng một lần
+  if (folder !== undefined) {
+    if (dest && dest !== folder) note = (note ? note + "\n" : "") + `ℹ️ Bỏ qua /cd ${dest} vì đã chọn nơi lưu rõ ràng.`;
+    dest = folder;
+  }
   const job = { job_id: id, links, account, folder: dest, group: !!group, chat_id: chatId, msg_id: "", created: Date.now(), attempts: 0 };
   q.push(job);
   const where = dest ? `${root(env)}/${dest}` : (job.group ? `${root(env)}/album/<số mới>` : `${root(env)} (tự chia: đơn lẻ / album)`);
@@ -684,4 +799,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData };
+export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice };

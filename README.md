@@ -95,8 +95,11 @@ E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra wor
 
 ## Link đã tải
 - Sau khi upload xong, workflow gọi `POST /job-report` của Worker (ký HMAC-SHA256 bằng `TG_BOT_TOKEN`, cùng cách với `/job-state`, không cần secret mới; mỗi job chỉ nhận 1 lần). Worker ghi vào KV `done:<c/id/msg | u/tên/msg>` = thư mục, loại, ngày — không hết hạn. Với link `t.me/c/...`, các tin cùng album (suy từ tên file tdl) cũng được ghi.
-- Gửi lại link đã tải → bot trả lời "Đã tải và lưu tại album 17 (dd/mm/yyyy) – bạn có muốn tải mới không?" + nút **✅ Có** / **❌ Không**.
-  **Có** = tải lại vào album MỚI (`album/<max+1>`, kể cả link vốn ở `đơn lẻ`); **Không** = bỏ qua.
-- Nhiều link / khoảng link, một số đã tải: hỏi 1 lần, liệt kê link trùng và thư mục. **Có** = tải cả tin vào 1 album mới; **Không** = chỉ tải link chưa tải (nhiều hơn 1 link → 1 album mới), không còn gì thì thôi.
-- Nút chỉ chủ bot bấm được, dùng 1 lần, hết hạn sau 24 giờ ("hết hạn"), bấm đúp không tạo job thứ hai (job id cố định theo yêu cầu). `/force` bỏ qua câu hỏi. Giới hạn ngày và 1 job/lần giữ nguyên (tính khi bấm Có).
+- **Chỉ định album ngay trong tin:** thêm token `abNN` (NN = 1…99999, không phân biệt hoa thường, đứng riêng, cách link bằng dấu cách / xuống dòng / dấu phẩy), vd `https://t.me/c/123/15 ab42` → tải TẤT CẢ link trong tin vào `album/42` (chưa có thì tạo), không hỏi gì dù link đã tải trước đây (trùng tên file tự thêm `_2`). Hai `abNN` khác nhau trong 1 tin hoặc số ngoài 1…99999 → bot báo lỗi. `abNN` thắng `/cd`; dùng được với `/main`, `/sub`, `/force`; giới hạn ngày, 1 job/lần, chặn link đang xử lý vẫn áp dụng.
+- **Gửi link đã tải (không có abNN)** → bot báo nơi đã lưu và hiện lựa chọn, mỗi lựa chọn 1 dòng:
+  - mọi link trùng cùng nằm trong 1 album N: "Link A đã nằm trong album N, chọn:" → *Tải tiếp link chưa tải vào album N* · *Tải tất cả vào album N* (tải lại cả link trùng, file trùng tên thêm `_2`) · *Tải tất cả vào album mới* · ❌ Hủy;
+  - trùng ở nhiều album khác nhau: liệt kê từng link + album; mỗi album một nút *Tải link chưa tải vào album N* (tối đa 4) + *Tải tất cả vào album mới* + Hủy. Bot không tự đoán;
+  - 1 link đã tải: *Tải lại vào album N* (hoặc *đơn lẻ* nếu vốn ở đơn lẻ) · *Tải lại vào album mới* · Hủy; bản ghi đơn lẻ / không rõ thư mục chỉ có lựa chọn album mới.
+  "Album mới" = số lớn nhất trên Drive + 1, tính lúc job chạy (Worker không đọc được Drive nên nút ghi "số lớn nhất + 1", tin trạng thái cho biết số thật).
+- Nút chỉ chủ bot bấm được, dùng 1 lần, hết hạn sau 24 giờ ("hết hạn"), bấm đúp không tạo job thứ hai (job id cố định theo yêu cầu). `/force` bỏ qua câu hỏi và tự chia như thường. Link tách được bằng dấu cách, xuống dòng hoặc dấu phẩy.
 - Link đang nằm trong hàng chờ hoặc đang tải: bot báo đang xử lý, không hỏi.

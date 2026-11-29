@@ -1,4 +1,4 @@
-import worker, { extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData } from "./src/index.js";
+import worker, { extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -204,132 +204,185 @@ assert.equal((await worker.fetch(new Request("https://w.example/job-report", { m
 await report({ job_id: "jrep3", folder: "album/30", kind: "album", items: [{ link: "https://t.me/c/123456/2", pairs: [] }] });
 assert.equal(JSON.parse(await env.STATE.get("done:c/123456/2")).f, "album/30");
 
-// ---- 1 link đã tải: hỏi, KHÔNG dispatch
-await reset(); await markDone("c/555555/7", "album/17");
-clear(); await post(msg(111, "https://t.me/c/555555/7"));
-assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 0);
-let ask = sent()[0];
-assert.match(ask.body.text, /Đã tải và lưu tại album 17 \(29\/11\/2026\) – bạn có muốn tải mới không\?/);
-assert.deepEqual(ask.body.reply_markup.inline_keyboard[0].map((b) => b.text), ["✅ Có", "❌ Không"]);
-let pid = pidOf(ask);
-assert.ok(JSON.parse(await env.STATE.get(`pending:${pid}`)).links.length === 1);
-// người lạ bấm -> im lặng, yêu cầu còn nguyên
-clear(); await press(999, `y:${pid}`, 4242);
-assert.equal(calls.length, 0); assert.ok(await env.STATE.get(`pending:${pid}`));
-// owner khác (222) bấm nút của 111 -> từ chối, không tiêu thụ yêu cầu
-clear(); await press(222, `y:${pid}`, 4242);
-assert.match(answers()[0], /không hợp lệ/); assert.ok(await env.STATE.get(`pending:${pid}`)); assert.equal((await queueNow()).length + dispatches().length, 0);
-// bấm ✅ Có -> tải lại vào album MỚI (group=true), dùng lại tin hỏi làm tin trạng thái
-clear(); await press(111, `y:${pid}`, 4242);
-d = dispatches()[0]; assert.ok(d, "phải dispatch sau khi bấm Có");
-assert.equal(d.body.inputs.group, "true"); assert.equal(d.body.inputs.folder, "");
-assert.deepEqual(JSON.parse(d.body.inputs.links), ["https://t.me/c/555555/7"]);
+// ======== Lựa chọn nơi lưu khi link đã tải (nút mỗi dòng) + abNN ========
+let pid;
+const rowsOf = (m) => m.body.reply_markup.inline_keyboard;
+const labels = (m) => rowsOf(m).map((r) => { assert.equal(r.length, 1, "mỗi nút một dòng"); return r[0].text; });
+const codesOf = (m) => rowsOf(m).map((r) => r[0].callback_data.split(":")[2]);
+const fresh = async (...recs) => { await reset(); await env.STATE.delete("active"); for (const k of [...env.STATE.m.keys()]) if (k.startsWith("done:c/555555")) env.STATE.m.delete(k); for (const [k, f, kind] of recs) await markDone(k, f, kind); clear(); };
+const L = (n) => `https://t.me/c/555555/${n}`;
+for (const k of [...env.STATE.m.keys()]) if (k.startsWith("done:c/555555")) env.STATE.m.delete(k);
+
+// parseTarget
+assert.deepEqual(parseTarget("https://t.me/c/1234567/5 ab42"), { n: 42 });
+assert.deepEqual(parseTarget("/main https://t.me/c/1234567/5\nAB7"), { n: 7 });
+assert.deepEqual(parseTarget("https://t.me/c/1234567/5,ab042, https://t.me/c/1234567/6"), { n: 42 });
+assert.deepEqual(parseTarget("https://t.me/c/1234567/5 ab42 ab42"), { n: 42 });
+assert.deepEqual(parseTarget("https://t.me/ab42/5"), { n: 0 });            // 'ab42' nằm trong link thì không phải vị trí
+assert.deepEqual(parseTarget("https://t.me/c/1234567/5 ab"), { n: 0 });
+assert.ok(parseTarget("https://t.me/c/1234567/5 ab0").error);
+assert.ok(parseTarget("https://t.me/c/1234567/5 ab100000").error);
+assert.ok(parseTarget("https://t.me/c/1234567/5 ab1 ab2").error);
+assert.deepEqual(parseActData("p:abcd1234:k16"), { pid: "abcd1234", code: "k16" });
+assert.equal(parseActData("p:abcd1234:k../"), null); assert.equal(parseActData("p:abcd1234:t1234567"), null);
+// dấu phẩy / xuống dòng / cách đều tách được link
+assert.deepEqual(extractLinks("https://t.me/c/123456/1,https://t.me/c/123456/2, https://t.me/abcd_e/3\nhttps://t.me/c/123456/4"),
+  ["https://t.me/c/123456/1", "https://t.me/c/123456/2", "https://t.me/abcd_e/3", "https://t.me/c/123456/4"]);
+assert.equal(planLinks("https://t.me/c/123456/1,https://t.me/c/123456/2").group, true);
+
+// --- 1) nhiều link, trùng đều nằm trong 1 album (A ở 16; B, C mới)
+await fresh(); await markDone("c/555555/1", "album/16");
+await post(msg(111, `${L(1)}\n${L(2)}\n${L(3)}`));
+assert.equal(dispatches().length, 0);
+let ch = sent()[0]; pid = pidOf(ch);
+assert.match(ch.body.text, /Link t\.me\/c\/555555\/1 đã nằm trong album 16, chọn:/);
+assert.deepEqual(labels(ch), ["Tải tiếp link chưa tải vào album 16", "Tải tất cả vào album 16", "Tải tất cả vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
+assert.deepEqual(codesOf(ch), ["k16", "t16", "n", "x"]);
+// tải tiếp link chưa tải vào album 16 -> chỉ B, C, folder=album/16
+clear(); await press(111, `p:${pid}:k16`, 4242);
+d = dispatches()[0]; assert.deepEqual(JSON.parse(d.body.inputs.links), [L(2), L(3)]); assert.equal(d.body.inputs.folder, "album/16");
 assert.equal(d.body.inputs.msg_id, "4242"); assert.equal(d.body.inputs.job_id, `j${pid}`);
-assert.ok(edits().some((e) => String(e.body.message_id) === "4242" && e.body.reply_markup.inline_keyboard[0][0].callback_data === `c:j${pid}`));
-assert.equal(await env.STATE.get(`pending:${pid}`), null);
-// bấm đúp / bấm lại -> "đã chọn rồi", không tạo thêm job
-clear(); await press(111, `y:${pid}`, 4242); await press(111, `n:${pid}`, 4242);
-assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 0);
-assert.deepEqual(answers(), ["Bạn đã chọn rồi.", "Bạn đã chọn rồi."]); assert.equal(edits().length, 0);
-// job vừa gửi đang chạy -> gửi lại cùng link: báo đang tải, không hỏi
-clear(); await post(msg(111, "https://t.me/c/555555/7"));
-assert.match(sent()[0].body.text, /đang trong hàng chờ\/đang tải/); assert.ok(!sent()[0].body.reply_markup);
-
-// ---- ❌ Không (1 link) -> bỏ qua, sửa tin, không tải
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/7")); pid = pidOf(sent()[0]);
-clear(); await press(111, `n:${pid}`, 4242);
-assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 0);
-assert.match(edits()[0].body.text, /Đã bỏ qua/); assert.deepEqual(edits()[0].body.reply_markup, { inline_keyboard: [] });
-
-// ---- hết hạn (KV xóa pending sau 24h): nút cũ -> 'hết hạn'
-clear(); await post(msg(111, "https://t.me/c/555555/7")); pid = pidOf(sent()[0]);
+assert.ok(edits().some((e) => e.body.reply_markup.inline_keyboard[0][0].callback_data === `c:j${pid}`));
+// bấm lại / bấm lựa chọn khác -> đã chọn rồi
+clear(); await press(111, `p:${pid}:t16`, 4242); await press(111, `p:${pid}:x`, 4242);
+assert.deepEqual(answers(), ["Bạn đã chọn rồi.", "Bạn đã chọn rồi."]); assert.equal(dispatches().length + (await queueNow()).length, 0);
+// tải tất cả vào album 16 (cả A trùng)
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)}\n${L(2)}\n${L(3)}`)); pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:t16`, 4242);
+d = dispatches()[0]; assert.equal(JSON.parse(d.body.inputs.links).length, 3); assert.equal(d.body.inputs.folder, "album/16");
+// tải tất cả vào album mới -> folder rỗng + group=true
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)},${L(2)},${L(3)}`)); pid = pidOf(sent()[0]);   // cách nhau dấu phẩy
+clear(); await press(111, `p:${pid}:n`, 4242);
+d = dispatches()[0]; assert.equal(JSON.parse(d.body.inputs.links).length, 3); assert.equal(d.body.inputs.folder, ""); assert.equal(d.body.inputs.group, "true");
+// hủy
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)} ${L(2)}`)); pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:x`, 4242);
+assert.equal(dispatches().length + (await queueNow()).length, 0); assert.match(edits()[0].body.text, /Đã hủy/);
+// mã không có trong danh sách nút -> từ chối, không tiêu thụ
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)} ${L(2)}`)); pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:t99`, 4242);
+assert.match(answers()[0], /không hợp lệ/); assert.ok(await env.STATE.get(`pending:${pid}`));
+// người lạ / owner khác chat
+clear(); await press(999, `p:${pid}:x`, 4242); assert.equal(calls.length, 0);
+clear(); await press(222, `p:${pid}:x`, 4242); assert.match(answers()[0], /không hợp lệ/); assert.ok(await env.STATE.get(`pending:${pid}`));
+// hết hạn
 await env.STATE.delete(`pending:${pid}`);
-clear(); await press(111, `y:${pid}`, 4242);
-assert.match(answers()[0], /hết hạn/); assert.match(edits()[0].body.text, /hết hạn/); assert.equal(dispatches().length, 0);
-clear(); await press(111, "y:zzzzzzzz", 4242); assert.match(answers()[0], /hết hạn/);   // id không tồn tại
+clear(); await press(111, `p:${pid}:x`, 4242);
+assert.match(answers()[0], /hết hạn/); assert.match(edits()[0].body.text, /hết hạn/);
+// tất cả link trùng cùng 1 album: không có 'tải tiếp'
+await fresh(["c/555555/2", "album/16"], ["c/555555/1", "album/16"]);
+await post(msg(111, `${L(1)} ${L(2)}`));
+assert.deepEqual(codesOf(sent()[0]), ["t16", "n", "x"]); assert.match(sent()[0].body.text, /2 link đã nằm trong album 16/);
 
-// ---- nhiều link, 2/3 đã tải
-await reset(); await env.STATE.delete("active");
-await env.STATE.delete("done:c/555555/7");
-await markDone("c/555555/8", "album/17"); await markDone("c/555555/9", "đơn lẻ", "single", Date.UTC(2026, 10, 1, 3));
-clear(); await post(msg(111, "https://t.me/c/555555/7 https://t.me/c/555555/8\nhttps://t.me/c/555555/9"));
-ask = sent()[0]; pid = pidOf(ask);
-assert.match(ask.body.text, /2\/3 link đã được tải trước đây/);
-assert.match(ask.body.text, /t\.me\/c\/555555\/8 → album 17/); assert.match(ask.body.text, /t\.me\/c\/555555\/9 → đơn lẻ \(01\/11\/2026\)/);
-assert.ok(!/c\/555555\/7 →/.test(ask.body.text));
-assert.match(ask.body.text, /Có = tải cả 3 link vào 1 album mới/); assert.match(ask.body.text, /Không = chỉ tải 1 link chưa tải/);
-// Không -> chỉ link 7; còn 1 link nên group=false (theo luật >1 link mới là album)
-clear(); await press(111, `n:${pid}`, 4242);
-d = dispatches()[0]; assert.deepEqual(JSON.parse(d.body.inputs.links), ["https://t.me/c/555555/7"]); assert.equal(d.body.inputs.group, "false");
-// Có -> cả 3 link, 1 album mới
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/7 https://t.me/c/555555/8\nhttps://t.me/c/555555/9")); pid = pidOf(sent()[0]);
-clear(); await press(111, `y:${pid}`, 4242);
-d = dispatches()[0]; assert.equal(JSON.parse(d.body.inputs.links).length, 3); assert.equal(d.body.inputs.group, "true");
-// Không với 2 link chưa tải -> album (group=true)
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/6 https://t.me/c/555555/7 https://t.me/c/555555/8")); pid = pidOf(sent()[0]);
-assert.match(sent()[0].body.text, /Không = chỉ tải 2 link chưa tải \(vào 1 album mới\)/);
-clear(); await press(111, `n:${pid}`, 4242);
-d = dispatches()[0]; assert.equal(JSON.parse(d.body.inputs.links).length, 2); assert.equal(d.body.inputs.group, "true");
-// Tất cả đã tải + Không -> không tải gì
-await reset(); await env.STATE.delete("active");
-await markDone("c/555555/7", "album/3");
-clear(); await post(msg(111, "https://t.me/c/555555/7 https://t.me/c/555555/8")); pid = pidOf(sent()[0]);
-assert.match(sent()[0].body.text, /Không = bỏ qua, không tải gì/);
-clear(); await press(111, `n:${pid}`, 4242);
-assert.equal(dispatches().length + (await queueNow()).length, 0); assert.match(edits()[0].body.text, /Đã bỏ qua/);
+// --- 2) trùng ở nhiều album khác nhau: A ở 16, B ở 18, C mới
+await fresh(["c/555555/1", "album/16"], ["c/555555/2", "album/18"], ["c/555555/9", "đơn lẻ", "single"]);
+await post(msg(111, `${L(1)}\n${L(2)}\n${L(3)}`));
+ch = sent()[0]; pid = pidOf(ch);
+assert.match(ch.body.text, /2\/3 link đã tải trước đây, nằm ở nhiều nơi khác nhau/);
+assert.match(ch.body.text, /c\/555555\/1 → album 16/); assert.match(ch.body.text, /c\/555555\/2 → album 18/); assert.match(ch.body.text, /không tự đoán/);
+assert.deepEqual(labels(ch), ["Tải link chưa tải vào album 16", "Tải link chưa tải vào album 18", "Tải tất cả vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
+clear(); await press(111, `p:${pid}:k18`, 4242);
+d = dispatches()[0]; assert.deepEqual(JSON.parse(d.body.inputs.links), [L(3)]); assert.equal(d.body.inputs.folder, "album/18");
+// album 16 + 18 + đơn lẻ, giới hạn 4 album
+await fresh(); for (const [i, a] of [[11, 1], [12, 2], [13, 3], [14, 4], [15, 5], [16, 6]]) await markDone(`c/555555/${i}`, `album/${a}`);
+await post(msg(111, [11, 12, 13, 14, 15, 16, 17].map(L).join(" ")));
+assert.deepEqual(codesOf(sent()[0]), ["k1", "k2", "k3", "k4", "n", "x"]);
+// toàn bộ link trùng ở 2 album: chỉ album mới + hủy
+await fresh(["c/555555/1", "album/16"], ["c/555555/2", "album/18"]); await post(msg(111, `${L(1)} ${L(2)}`));
+assert.deepEqual(codesOf(sent()[0]), ["n", "x"]);
 
-// ---- khoảng link: chỉ cần 1 id trong khoảng đã tải là hỏi
-await reset(); await env.STATE.delete("active");
-await markDone("c/555555/102", "album/9");
-clear(); await post(msg(111, "https://t.me/c/555555/100-103"));
-ask = sent()[0]; pid = pidOf(ask);
-assert.match(ask.body.text, /1\/4 link đã được tải/); assert.match(ask.body.text, /c\/555555\/102 → album 9/);
-clear(); await press(111, `n:${pid}`, 4242);
-assert.equal(JSON.parse(dispatches()[0].body.inputs.links).length, 3);
-
-// ---- /force bỏ qua câu hỏi
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "/force https://t.me/c/555555/7"));
-assert.equal(dispatches().length, 1); assert.ok(!sent().some((m) => m.body.reply_markup && /y:/.test(JSON.stringify(m.body.reply_markup)) ));
-// link chưa từng tải: tải thẳng, không hỏi
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/999"));
-assert.equal(dispatches().length, 1);
-// /cd được dùng ở thời điểm xếp hàng (khi bấm Có), chỉ một lần
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/8")); pid = pidOf(sent()[0]);
-await post(msg(111, "/cd album/50"));
-clear(); await press(111, `y:${pid}`, 4242);
-assert.equal(dispatches()[0].body.inputs.folder, "album/50"); assert.equal(await env.STATE.get("dest"), null);
-// giới hạn ngày vẫn áp dụng khi bấm Có
-await reset(); await env.STATE.delete("active");
-clear(); await post(msg(111, "https://t.me/c/555555/8")); pid = pidOf(sent()[0]);
+// --- 3) bản ghi đơn lẻ / không rõ thư mục
+await fresh(["c/555555/1", "đơn lẻ", "single"]);
+await post(msg(111, `${L(1)} ${L(2)}`));
+assert.deepEqual(labels(sent()[0]), ["Tải link chưa tải vào album mới (số lớn nhất + 1)", "Tải tất cả vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
+pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:kn`, 4242);
+d = dispatches()[0]; assert.deepEqual(JSON.parse(d.body.inputs.links), [L(2)]); assert.equal(d.body.inputs.folder, ""); assert.equal(d.body.inputs.group, "true");
+await fresh(["c/555555/1", "đơn lẻ", "single"]); await post(msg(111, L(1)));          // 1 link đơn lẻ
+assert.deepEqual(labels(sent()[0]), ["Tải lại vào đơn lẻ", "Tải lại vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
+pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:ts`, 4242);
+d = dispatches()[0]; assert.equal(d.body.inputs.group, "false"); assert.equal(d.body.inputs.folder, "");
+await fresh(); await env.STATE.put("done:c/555555/1", JSON.stringify({ f: "", k: "album", d: 0, j: "x" }));   // không rõ thư mục
+await post(msg(111, L(1)));
+assert.deepEqual(labels(sent()[0]), ["Tải lại vào album mới (số lớn nhất + 1)", "❌ Hủy"]); assert.match(sent()[0].body.text, /không rõ thư mục/);
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, L(1)));            // 1 link, album 16
+assert.deepEqual(labels(sent()[0]), ["Tải lại vào album 16", "Tải lại vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
+assert.match(sent()[0].body.text, /Đã tải và lưu tại album 16/);
+pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:t16`, 4242);
+d = dispatches()[0]; assert.equal(d.body.inputs.folder, "album/16"); assert.deepEqual(JSON.parse(d.body.inputs.links), [L(1)]);
+// /cd bị thay thế bởi lựa chọn rõ ràng
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, L(1))); pid = pidOf(sent()[0]); await post(msg(111, "/cd Khac/Thu"));
+clear(); await press(111, `p:${pid}:n`, 4242);
+d = dispatches()[0]; assert.equal(d.body.inputs.folder, ""); assert.equal(await env.STATE.get("dest"), null);
+assert.ok(edits().some((e) => /Bỏ qua \/cd/.test(e.body.text)));
+// giới hạn ngày vẫn áp dụng
+await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)} ${L(2)}`)); pid = pidOf(sent()[0]);
 await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "30");
-clear(); await press(111, `y:${pid}`, 4242);
+clear(); await press(111, `p:${pid}:n`, 4242);
 assert.equal(dispatches().length, 0); assert.match(edits()[0].body.text, /Vượt giới hạn ngày/);
-// một job chỉ chạy tại một thời điểm: bấm Có khi đang có job -> xếp hàng chờ
-await reset(); await env.STATE.delete("active");
-await post(msg(111, "https://t.me/c/555555/1001"));      // job chạy ngay (active)
-clear(); await post(msg(111, "https://t.me/c/555555/8")); pid = pidOf(sent()[0]);
-clear(); await press(111, `y:${pid}`, 4242);
+// đang có job chạy: xếp hàng chờ (1 job một lúc)
+await fresh(); await post(msg(111, L(500)));      // chạy ngay
+await env.STATE.put("done:c/555555/1", JSON.stringify({ f: "album/16", k: "album", d: 1, j: "x" }));
+clear(); await post(msg(111, `${L(1)} ${L(2)}`)); pid = pidOf(sent()[0]);
+clear(); await press(111, `p:${pid}:n`, 4242);
 assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 1);
-assert.match(edits()[0].body.text, /Đang chờ khởi động/);
-// link đang nằm trong hàng chờ: gửi lại -> báo đang xử lý (không hỏi)
-clear(); await post(msg(111, "https://t.me/c/555555/8"));
-assert.match(sent()[0].body.text, /đang trong hàng chờ/);
-// kết thúc job (report) -> link được ghi nhớ -> lần sau hỏi, hiển thị đúng thư mục
-await env.STATE.delete("queue"); await env.STATE.delete("active");
-await report({ job_id: "jfin1", folder: "album/18", kind: "album", items: [{ link: "https://t.me/c/555555/1001", pairs: [] }] });
-clear(); await post(msg(111, "https://t.me/c/555555/1001"));
-assert.match(sent()[0].body.text, /Đã tải và lưu tại album 18/);
+clear(); await post(msg(111, L(2)));          // đang trong hàng chờ -> không hỏi
+assert.match(sent()[0].body.text, /đang trong hàng chờ/); assert.ok(!sent()[0].body.reply_markup);
+
+// --- 4) /force: bỏ qua mọi câu hỏi, tự chia như thường
+await fresh(); clear(); await post(msg(111, `/force ${L(1)} ${L(2)}`));
+d = dispatches()[0]; assert.ok(d); assert.equal(d.body.inputs.folder, ""); assert.equal(d.body.inputs.group, "true"); assert.ok(!sent().some((m) => /p:/.test(JSON.stringify(m.body.reply_markup || {}))));
+
+// --- 5) abNN: tải TẤT CẢ vào album đó, không hỏi, kể cả link trùng
+await fresh(["c/555555/1", "album/16"], ["c/555555/2", "album/18"]);
+await post(msg(111, `${L(1)} ${L(2)} ${L(3)} ab42`));
+d = dispatches()[0]; assert.ok(d, "abNN phải dispatch ngay, không hỏi");
+assert.equal(d.body.inputs.folder, "album/42"); assert.equal(JSON.parse(d.body.inputs.links).length, 3);
+assert.ok(!sent().some((m) => /p:/.test(JSON.stringify(m.body.reply_markup || {}))));
+assert.match(sent()[0].body.text, /album\/42/);
+// 1 link + ab42 viết hoa, xuống dòng, dấu phẩy, kèm /sub
+await fresh(); await post(msg(111, `/sub ${L(1)},\nAB5`));
+d = dispatches()[0]; assert.equal(d.body.inputs.folder, "album/5"); assert.equal(d.body.inputs.account, "sub");
+await fresh(); await post(msg(111, `ab9 ${L(7)}`));    // abNN đứng trước link
+d = dispatches()[0]; assert.equal(d.body.inputs.folder, "album/9");
+await fresh(); await post(msg(111, `${L(4)},${L(5)},${L(6)},ab33`));
+d = dispatches()[0]; assert.equal(JSON.parse(d.body.inputs.links).length, 3); assert.equal(d.body.inputs.folder, "album/33");
+// abNN thắng /cd
+await fresh(); await post(msg(111, "/cd Khac/Thu")); clear(); await post(msg(111, `${L(8)} ab12`));
+d = dispatches()[0]; assert.equal(d.body.inputs.folder, "album/12"); assert.equal(await env.STATE.get("dest"), null);
+assert.match(sent()[0].body.text, /Bỏ qua \/cd/);
+// abNN: sai / nhiều vị trí khác nhau -> báo lỗi, không tải
+for (const bad of [`${L(1)} ab0`, `${L(1)} ab100000`, `${L(1)} ab1 ab2`]) {
+  await fresh(); await post(msg(111, bad));
+  assert.equal(dispatches().length + (await queueNow()).length, 0, bad); assert.match(sent()[0].body.text, /^❌/); 
+}
+// abNN không có link -> hướng dẫn
+await fresh(); await post(msg(111, "ab42")); assert.match(sent()[0].body.text, /Không thấy link/);
+// abNN vẫn tôn trọng giới hạn ngày và hàng chờ (một job một lúc)
+await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "29");
+await post(msg(111, `${L(1)} ${L(2)} ab3`)); assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày/);
+await fresh(); await post(msg(111, `${L(20)} ab3`)); clear(); await post(msg(111, `${L(21)} ab3`));
+assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 1);
+// abNN: link đang trong hàng chờ vẫn bị chặn (chống gửi đúp)
+clear(); await post(msg(111, `${L(21)} ab3`)); assert.match(sent()[0].body.text, /đang trong hàng chờ/);
+// báo cáo thư mục sau khi xong: folder album/42 kind custom -> lần sau hỏi, hiển thị album 42
+await fresh();
+await report({ job_id: "jab42", folder: "album/42", kind: "custom", items: [{ link: L(300), pairs: [] }] });
+await post(msg(111, L(300)));
+assert.match(sent()[0].body.text, /Đã tải và lưu tại album 42/); assert.deepEqual(codesOf(sent()[0]), ["t42", "n", "x"]);
+
+// --- 6) nút "y:/n:" của bản cũ (yêu cầu đã gửi trước khi nâng cấp) vẫn chạy
+await fresh();
+await env.STATE.put("pending:legacy001", JSON.stringify({ chat_id: "111", links: [L(1)], dups: [L(1)], account: "auto", group: false, msg_id: "77" }));
+clear(); await press(111, "y:legacy001", 77);
+d = dispatches()[0]; assert.equal(d.body.inputs.group, "true"); assert.equal(d.body.inputs.folder, "");
 
 // bản ghi cũ (backfill) không rõ thư mục
 await reset(); await env.STATE.delete("active");
 await env.STATE.put("done:u/oldchan/4321", JSON.stringify({ f: "", k: "album", d: Date.UTC(2026, 10, 29, 2), j: "jold" }));
 clear(); await post(msg(111, "https://t.me/OldChan/4321"));
-assert.match(sent()[0].body.text, /Đã tải và lưu \(không rõ thư mục\) \(29\/11\/2026\) – bạn có muốn tải mới không\?/);
+assert.match(sent()[0].body.text, /Đã tải và lưu \(không rõ thư mục\) \(29\/11\/2026\)\.\nt\.me\/OldChan\/4321\nBạn muốn làm gì\?/);
 
 console.log("tests ok");
