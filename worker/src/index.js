@@ -55,12 +55,12 @@ export default {
       if (url.pathname === "/") return new Response("ok");
       return new Response("not found", { status: 404 });
     } catch (e) {
-      console.error("fetch error", e && e.message);
+      console.error("fetch error", errMsg(env, e));
       return new Response("error", { status: 500 });
     }
   },
   async scheduled(_ev, env, ctx) {
-    ctx.waitUntil(pump(env).catch((e) => console.error("pump", e && e.message)));
+    ctx.waitUntil(pump(env).catch((e) => console.error("pump", errMsg(env, e))));
   },
 };
 
@@ -109,7 +109,23 @@ function safeEq(a, b) {
 const today = () => new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10); // UTC+7
 const limit = (env) => parseInt(env.DAILY_LIMIT || "30", 10);
 
+// Che mọi thứ giống secret trước khi gửi ra Telegram hoặc ghi log (phòng lỗi lạ có kèm URL/token).
+function redact(env, s) {
+  s = String(s ?? "");
+  for (const k of ["TG_BOT_TOKEN", "GH_PAT"]) {
+    const v = env && env[k];
+    if (typeof v === "string" && v.length >= 8) s = s.split(v).join("***");
+  }
+  return s
+    .replace(/bot\d{5,}:[A-Za-z0-9_-]{20,}/g, "bot***")
+    .replace(/\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/g, "***")
+    .replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "***")
+    .replace(/\b1\/\/[A-Za-z0-9._-]{20,}/g, "***");
+}
+const errMsg = (env, e) => redact(env, e && e.message ? e.message : "không rõ").slice(0, 300);
+
 async function tg(env, method, body) {
+  if (body && typeof body.text === "string") body = { ...body, text: redact(env, body.text) };
   const r = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -305,10 +321,20 @@ async function setup(req, env) {
   }
   const miss = configured(env).filter((k) => k !== "GH_PAT");
   if (miss.length) return new Response(`Thiếu secret: ${miss.join(", ")}`, { status: 503 });
+  const origin = new URL(req.url).origin;
+  // /setup là trang công khai: nếu webhook đã đúng và đang chạy tốt thì không làm gì (không ghi KV, không bỏ tin đang chờ),
+  // để người lạ gọi liên tục cũng không phá được bot hay làm cạn hạn mức ghi KV.
+  try {
+    const wi = await (await tg(env, "getWebhookInfo", {})).json();
+    const r = wi && wi.result;
+    const au = (r && r.allowed_updates) || [];
+    if (r && r.url === `${origin}/webhook` && au.includes("message") && au.includes("callback_query") && !/40[13]/.test(String(r.last_error_message || ""))) {
+      return new Response("Webhook đã đặt sẵn ✅ (không cần làm lại)", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+  } catch (e) { console.error("getWebhookInfo", errMsg(env, e)); }
   // chống spam: tối đa 1 lần/phút
   if (await env.STATE.get("setup-lock")) return new Response("Thử lại sau 1 phút", { status: 429 });
   await env.STATE.put("setup-lock", "1", { expirationTtl: 60 });
-  const origin = new URL(req.url).origin;
   const r1 = await tg(env, "setWebhook", {
     url: `${origin}/webhook`,
     secret_token: await webhookSecret(env),
@@ -344,7 +370,7 @@ async function webhook(req, env, ctx) {
   const from = msg ? msg.from : cb ? cb.from : null;
   const chat = msg ? msg.chat : cb && cb.message ? cb.message.chat : null;
   // Chỉ các ID trong OWNER_ID, chỉ chat riêng; người khác: im lặng hoàn toàn (kể cả nút bấm).
-  if (!from || !isOwner(env, from.id) || !chat || chat.type !== "private") return new Response("ok");
+  if (!from || !isOwner(env, from.id) || !chat || chat.type !== "private" || String(chat.id) !== String(from.id)) return new Response("ok");
 
   if (typeof upd.update_id === "number") {
     const k = `upd:${upd.update_id}`;
@@ -353,12 +379,12 @@ async function webhook(req, env, ctx) {
   }
   const chatId = String(chat.id);
   if (cb) {
-    ctx.waitUntil(onCallback(env, cb, chatId).catch((e) => console.error("callback", e && e.message)));
+    ctx.waitUntil(onCallback(env, cb, chatId).catch((e) => console.error("callback", errMsg(env, e))));
     return new Response("ok");
   }
   ctx.waitUntil(handle(env, msg, chatId).catch(async (e) => {
-    console.error("handle", e && e.message);
-    await say(env, `⚠️ Lỗi: ${e && e.message ? e.message : "không rõ"}`, chatId).catch(() => {});
+    console.error("handle", errMsg(env, e));
+    await say(env, `⚠️ Lỗi: ${errMsg(env, e)}`, chatId).catch(() => {});
   }));
   return new Response("ok");
 }
@@ -702,8 +728,14 @@ async function modeText(env) {
     : `🤖 Chế độ tự động:\n• 1 ảnh/video → ${root(env)}/đơn lẻ\n• album hoặc nhiều link trong 1 tin → ${root(env)}/album/<số mới>`;
 }
 
+const DRIVE_OPS_PER_DAY = 40; // /ls + /mkdir mỗi ngày (mỗi lần tốn 1 lượt GitHub Actions)
+
 async function driveOp(env, op, path, chatId) {
   const dest = String(chatId || firstOwner(env));
+  const dk = `drvops:${today()}`;
+  const used = parseInt((await env.STATE.get(dk)) || "0", 10);
+  if (used >= DRIVE_OPS_PER_DAY) return say(env, `🚫 Đã dùng ${used}/${DRIVE_OPS_PER_DAY} lệnh /ls, /mkdir hôm nay. Thử lại ngày mai.`, dest);
+  await env.STATE.put(dk, String(used + 1), { expirationTtl: 3 * 86400 });
   const r = await gh(env, `/actions/workflows/${env.GH_WORKFLOW}/dispatches`, {
     method: "POST",
     body: JSON.stringify({ ref: "main", inputs: { mode: "drive", op, path, chat_id: dest, job_id: newJobId() } }),
@@ -799,4 +831,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice };

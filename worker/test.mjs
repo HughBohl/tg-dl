@@ -1,4 +1,4 @@
-import worker, { extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { redact, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -384,5 +384,41 @@ await reset(); await env.STATE.delete("active");
 await env.STATE.put("done:u/oldchan/4321", JSON.stringify({ f: "", k: "album", d: Date.UTC(2026, 10, 29, 2), j: "jold" }));
 clear(); await post(msg(111, "https://t.me/OldChan/4321"));
 assert.match(sent()[0].body.text, /Đã tải và lưu \(không rõ thư mục\) \(29\/11\/2026\)\.\nt\.me\/OldChan\/4321\nBạn muốn làm gì\?/);
+
+// ---------- bảo mật ----------
+// che token trong mọi chữ gửi ra ngoài
+assert.equal(redact({ TG_BOT_TOKEN: "123456:ABCDEF" }, "x https://api.telegram.org/bot123456:ABCDEF/sendMessage y"), "x https://api.telegram.org/bot***/sendMessage y");
+assert.ok(!redact({}, "url bot1234567:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0 z").includes("AAHdq"));
+assert.ok(!redact({}, "github_pat_11ABCDEFG0123456789_abcdefghijkl").includes("11ABCDEFG"));
+assert.ok(!redact({}, "tok ya29.a0AfH6SMBxxxxxxxxxxxx").includes("a0AfH6"));
+assert.ok(!redact({ GH_PAT: "secretpat-value-1234" }, "err secretpat-value-1234").includes("secretpat"));
+// chat riêng nhưng chat.id khác from.id (không thể xảy ra với Telegram thật) -> bỏ qua
+clear(); await post(msg(111, "/help", 222)); assert.equal(calls.length, 0);
+// /ls, /mkdir: tối đa 40 lần/ngày
+await env.STATE.put(`drvops:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "40");
+clear(); await post(msg(111, "/ls"));
+assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /40\/40/);
+await env.STATE.delete(`drvops:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`);
+clear(); await post(msg(111, "/ls album"));
+assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.path, "album");
+// /setup: webhook đã đúng -> không gọi setWebhook, không ghi KV
+{
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => String(url).endsWith("/getWebhookInfo")
+    ? new Response(JSON.stringify({ ok: true, result: { url: "https://w.example/webhook", allowed_updates: ["message", "callback_query"] } }))
+    : realFetch(url, init);
+  await env.STATE.delete("setup-lock"); clear();
+  const r = await worker.fetch(new Request("https://w.example/setup"), env, ctx);
+  assert.equal(r.status, 200); assert.match(await r.text(), /đặt sẵn/);
+  assert.equal(await env.STATE.get("setup-lock"), null);
+  assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
+  // webhook đang lỗi 403 (vd. đổi token) -> đặt lại
+  globalThis.fetch = async (url, init) => String(url).endsWith("/getWebhookInfo")
+    ? new Response(JSON.stringify({ ok: true, result: { url: "https://w.example/webhook", allowed_updates: ["message", "callback_query"], last_error_message: "Wrong response from the webhook: 403 Forbidden" } }))
+    : realFetch(url, init);
+  clear(); await worker.fetch(new Request("https://w.example/setup"), env, ctx);
+  assert.ok(calls.some((c) => c.u.endsWith("/setWebhook")));
+  globalThis.fetch = realFetch;
+}
 
 console.log("tests ok");

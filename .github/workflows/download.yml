@@ -160,7 +160,8 @@ jobs:
   download:
     name: Tải + đẩy lên Drive
     needs: [prepare, build]
-    if: needs.prepare.outputs.mode == 'download'
+    # Job có secret chỉ chạy trên nhánh main (phòng nhánh lạ/ref lạ được dispatch).
+    if: needs.prepare.outputs.mode == 'download' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     # Chỉ 1 job tải tại một thời điểm (không dùng cùng session Telegram song song).
@@ -224,7 +225,7 @@ jobs:
   drive:
     name: Thao tác thư mục Drive
     needs: prepare
-    if: needs.prepare.outputs.mode == 'drive'
+    if: needs.prepare.outputs.mode == 'drive' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

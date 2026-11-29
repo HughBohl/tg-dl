@@ -118,3 +118,89 @@ report_job() {
   echo "::warning::không báo được thư mục cho Worker (lần sau bot sẽ không nhớ link này)"
   return 0
 }
+
+# ---------- phòng thủ thêm ----------
+# redact: che chuỗi giống token (bot Telegram, GitHub, Google OAuth) trước khi đưa lên Telegram/log.
+redact() {
+  local s="${1:-}"
+  [[ -n "${TG_BOT_TOKEN:-}" && ${#TG_BOT_TOKEN} -ge 8 ]] && s="${s//"$TG_BOT_TOKEN"/***}"
+  printf '%s' "$s" | sed -E 's/bot[0-9]{5,}:[A-Za-z0-9_-]{20,}/bot***/g; s/(github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/***/g; s/ya29\.[A-Za-z0-9._-]{10,}/***/g; s#1//[A-Za-z0-9._-]{20,}#***#g'
+}
+
+# rclone_safe: chỉ cho các lệnh đọc/tạo/chép. Không bao giờ xóa/di chuyển/đồng bộ trên Drive, kể cả khi code sau này viết nhầm.
+rclone_safe() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      delete|deletefile|purge|rmdir|rmdirs|sync|bisync|move|moveto|cleanup|dedupe|settier|backend|config|serve|mount|rcd|link|copyurl|rc)
+        echo "::error::rclone_safe: chặn lệnh nguy hiểm '$a'" >&2; return 97 ;;
+    esac
+  done
+  rclone "$@" --max-delete 0
+}
+
+# mask_rclone_conf <file>: báo GitHub che access_token / refresh_token / client_secret trong log
+# (secret RCLONE_CONF nhiều dòng nên GitHub không tự che được từng giá trị con). Không in gì khác.
+mask_rclone_conf() {
+  [[ -s "${1:-}" ]] || return 0
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import json, re, sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    k, _, v = line.partition("=")
+    k, v = k.strip(), v.strip()
+    if not v:
+        continue
+    if k == "token":
+        try:
+            t = json.loads(v)
+        except Exception:
+            t = {}
+        for f in ("access_token", "refresh_token"):
+            if isinstance(t.get(f), str) and t[f]:
+                print("::add-mask::" + t[f])
+    if k in ("client_secret", "token", "service_account_credentials") and len(v) >= 8:
+        print("::add-mask::" + v)
+PY
+}
+
+# sanitize_names <thư mục>: đổi tên file có ký tự điều khiển / ký tự đảo chiều (RTL, giả đuôi file) / quá dài.
+# Tên bình thường giữ nguyên. Không đụng symlink (đã lọc trước đó) và không đi ra ngoài thư mục.
+sanitize_names() {
+  python3 - "$1" <<'PY'
+import os, sys, unicodedata
+d = sys.argv[1]
+BIDI = {chr(c) for c in (0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069)}
+names = sorted(os.listdir(d))
+taken = {n.lower() for n in names}
+for n in names:
+    p = os.path.join(d, n)
+    if os.path.islink(p):
+        os.remove(p)  # symlink không bao giờ được upload
+        continue
+    if not os.path.isfile(p):
+        continue
+    s = unicodedata.normalize("NFC", n)
+    s = "".join("_" if (unicodedata.category(ch) == "Cc" or ch in BIDI) else ch for ch in s)
+    s = s.replace("/", "_").replace("\\", "_").strip()
+    if s in ("", ".", ".."):
+        s = "file"
+    b = s.encode("utf-8")
+    if len(b) > 200:
+        stem, dot, ext = s.rpartition(".")
+        ext = ("." + ext) if dot and len(ext.encode()) <= 10 else ""
+        stem = s[: len(s) - len(ext)] if ext else s
+        while len((stem + ext).encode("utf-8")) > 200:
+            stem = stem[:-1]
+        s = stem + ext
+    if s == n:
+        continue
+    base, i = s, 2
+    while s.lower() in taken:
+        stem, dot, ext = base.rpartition(".")
+        s = f"{stem}_{i}.{ext}" if dot else f"{base}_{i}"
+        i += 1
+    taken.add(s.lower())
+    os.rename(p, os.path.join(d, s))
+    print(f"đổi tên file không an toàn -> {s[:60]!r}")
+PY
+}

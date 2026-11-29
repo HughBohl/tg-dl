@@ -8,12 +8,12 @@ source "$SCRIPT_DIR/lib.sh"
 TMP="${RUNNER_TEMP:-/tmp}/tgdl"; mkdir -p "$TMP"; chmod 700 "$TMP"
 TG() { bash "$SCRIPT_DIR/tg.sh" "$1" || true; }
 RC="$TMP/rclone.conf"
-[[ -n "${CONF_RCLONE:-}" ]] && printf '%s\n' "$CONF_RCLONE" > "$RC"
+if [[ -n "${CONF_RCLONE:-}" ]]; then printf '%s\n' "$CONF_RCLONE" > "$RC"; chmod 600 "$RC"; mask_rclone_conf "$RC"; fi
 unset CONF_RCLONE
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
   TG "⚠️ Chưa cấu hình Drive (secret RCLONE_CONF)."; touch "$TMP/notified"; exit 1
 fi
-RCL=(rclone --config "$RC" --retries 2 --timeout 2m --contimeout 30s)
+RCL=(rclone_safe --config "$RC" --retries 2 --timeout 2m --contimeout 30s)
 REL=(); if [[ -n "${DPATH:-}" ]]; then IFS=/ read -r -a REL <<<"$(nfc "$DPATH")"; fi
 T="$(dpath "${REL[@]+"${REL[@]}"}")"
 S="$(dshow "${REL[@]+"${REL[@]}"}")"

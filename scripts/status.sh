@@ -2,6 +2,8 @@
 # Tin nhắn trạng thái sống trên Telegram: gửi 1 tin rồi sửa (tối đa ~1 lần/4 giây), có nút "❌ Hủy".
 # Dùng bằng cách source; chạy trực tiếp: status.sh <error|canceled|info> "<nội dung>"  (dùng ở bước báo lỗi/hủy).
 # Cần env: TG_BOT_TOKEN, CHAT_ID (hoặc OWNER_ID), JOB_ID; tuỳ chọn MSG_ID (tin có sẵn do Worker tạo).
+# shellcheck source=lib.sh
+declare -F redact >/dev/null || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 _ST_DIR="${RUNNER_TEMP:-/tmp}/tgdl"
 mkdir -p "$_ST_DIR"; chmod 700 "$_ST_DIR" 2>/dev/null || true
 export LC_ALL=C.UTF-8 LANG=C.UTF-8
@@ -21,7 +23,7 @@ _st_chat() {
 # _st_call <method> <json>: gọi Bot API, token không lên dòng lệnh. In JSON trả về.
 _st_call() {
   local f; f="$(mktemp "$_ST_DIR/req.XXXXXX")"
-  printf '%s' "$2" > "$f"
+  redact "$2" > "$f"   # không bao giờ để lộ token trong tin gửi đi
   curl -sS --max-time 15 -H 'content-type: application/json' --data-binary "@$f" \
     --config - <<<"url = \"https://api.telegram.org/bot${TG_BOT_TOKEN}/$1\"" 2>/dev/null || true
   rm -f "$f"

@@ -36,7 +36,9 @@ if (( ${#OWNERS[@]} > 0 )) && ! in_owners "$chat"; then
   echo "::warning::chat_id không nằm trong OWNER_ID, không gửi"
   exit 0
 fi
-msg="${msg:0:3900}"
+# shellcheck source=lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+msg="$(redact "${msg:0:3900}")"
 curl -fsS --max-time 20 --retry 2 -o /dev/null \
   --data-urlencode "chat_id=${chat}" --data-urlencode "text=${msg}" \
   --data-urlencode "disable_web_page_preview=true" \

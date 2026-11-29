@@ -22,7 +22,7 @@ GROUP="${GROUP:-false}"        # true = tin nhắn có nhiều link -> luôn là
 CUSTOM="$(nfc "${FOLDER:-}")"  # thư mục tuỳ chọn (từ /cd), chuẩn hóa NFC; rỗng = tự chia
 
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
-lasterr() { grep -E -i 'error|failed|rpc' "$1" | tail -1 | sed -E 's/[[:cntrl:]]//g' | cut -c1-200; }
+lasterr() { { grep -E -i 'error|failed|rpc' "$1" | tail -1 | sed -E 's/[[:cntrl:]]//g' | cut -c1-200 || true; } | { IFS= read -r x || true; redact "${x:-}"; }; }
 fatal() { st_final "❌ Job ${JOB_ID}: $1"; : > "$TMP/notified"; exit 1; }
 
 # ---------- trạng thái ----------
@@ -80,7 +80,7 @@ write_session main "${TDL_SESSION_MAIN:-}"
 unset TDL_SESSION_SUB TDL_SESSION_MAIN
 
 RC="$TMP/rclone.conf"
-if [[ -n "${CONF_RCLONE:-}" ]]; then printf '%s\n' "$CONF_RCLONE" > "$RC"; fi
+if [[ -n "${CONF_RCLONE:-}" ]]; then printf '%s\n' "$CONF_RCLONE" > "$RC"; chmod 600 "$RC"; mask_rclone_conf "$RC"; fi
 unset CONF_RCLONE
 
 st_init
@@ -94,7 +94,7 @@ avail=(); for a in "${ORDER[@]}"; do [[ -n "${HAS[$a]:-}" ]] && avail+=("$a"); d
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
   fatal "chưa cấu hình Drive (secret RCLONE_CONF với remote tên 'gdrive'). Chưa tải gì."
 fi
-RCL=(rclone --config "$RC" --retries 3 --low-level-retries 10 --timeout 10m --contimeout 30s)
+RCL=(rclone_safe --config "$RC" --retries 3 --low-level-retries 10 --timeout 10m --contimeout 30s)
 
 if check_cancel; then st_final "⏹ Job ${JOB_ID} đã bị hủy trước khi chạy."; : > "$TMP/notified"; exit 0; fi
 
@@ -153,7 +153,7 @@ for ((i=0; i<N; i++)); do
     if grep -Eq "$AUTH_RE" "$log"; then DEAD[$a]=1; reason="session '$a' hết hạn/bị thu hồi, cần đăng nhập lại"; continue; fi
     if (( rc == 124 || rc == 137 )); then reason="quá thời gian 45 phút"; break; fi
     if grep -Eq "$ACCESS_RE" "$log"; then reason="tài khoản '$a' không vào được nhóm/tin này"; continue; fi
-    reason="$(lasterr "$log")"; [[ -z "$reason" ]] && reason="tdl lỗi (mã $rc)"
+    reason="$(lasterr "$log" || true)"; [[ -z "$reason" ]] && reason="tdl lỗi (mã $rc)"
     break
   done
   (( CANCELED )) && { sudo rm -rf "$d"; break; }
@@ -167,6 +167,7 @@ for ((i=0; i<N; i++)); do
   stage="$TMP/stage/l$n"; sudo rm -rf "$stage"; mkdir -p "$stage"
   sudo find "$d" -type f ! -name '*.tmp' -exec mv -t "$stage" {} + 2>/dev/null || true
   sudo chown -R "$(id -u):$(id -g)" "$stage"; sudo rm -rf "$d"
+  sanitize_names "$stage"
   nf=$(find "$stage" -type f | wc -l)
   if (( nf == 0 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: tin này không có media"); rm -rf "$stage"; continue; fi
   # tên file tdl: <DialogID>_<MessageID>_<tên>; ghi lại để biết các tin cùng album cũng đã được tải
@@ -222,24 +223,25 @@ target=""
 # shellcheck disable=SC2034
 while IFS= read -r nm; do [[ -n "$nm" ]] && TAKEN[$(nfc "${nm,,}")]=1; done < <("${RCL[@]}" lsf --files-only "$DEST" 2>/dev/null || true)
 up_ok=0; up_bad=0; bytes=0; img=0; vid=0; oth=0
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   if [[ -f "$TMP/cancelled" ]] || check_cancel; then CANCELED=1; break; fi
   base="$(basename "$f")"; nbase="$(nfc "$base")"
   ln=""; [[ "$f" =~ /stage/l([0-9]+)/ ]] && ln="${BASH_REMATCH[1]}"
   # shellcheck disable=SC2034
   unique_name "$nbase" TAKEN target
   sz=$(stat -c %s "$f")
-  if "${RCL[@]}" copyto "$f" "$DEST/$target" --stats 0 >"$TMP/rc.log" 2>&1; then
+  # --immutable: không bao giờ ghi đè file đã có trên Drive (trùng tên đã được đổi _2 ở trên; đây là lớp chặn dự phòng)
+  if "${RCL[@]}" copyto "$f" "$DEST/$target" --immutable --stats 0 >"$TMP/rc.log" 2>&1; then
     up_ok=$((up_ok+1)); bytes=$((bytes+sz))
     if [[ -n "$ln" ]]; then LUP_OK[$ln]=$(( ${LUP_OK[$ln]:-0} + 1 )); fi
     case "${base,,}" in *.jpg|*.jpeg|*.png|*.webp|*.gif|*.heic) img=$((img+1)) ;; *.mp4|*.mov|*.mkv|*.webm|*.avi|*.m4v|*.ts) vid=$((vid+1)) ;; *) oth=$((oth+1)) ;; esac
   else
     up_bad=$((up_bad+1)); if [[ -n "$ln" ]]; then LUP_BAD[$ln]=$(( ${LUP_BAD[$ln]:-0} + 1 )); fi
-    FAILMSG+=("upload ${base:0:40}: $(lasterr "$TMP/rc.log")")
+    FAILMSG+=("upload ${base:0:40}: $(lasterr "$TMP/rc.log" || true)")
   fi
   UP_DONE=$((up_ok+up_bad)); push
   shred -fuz -n 1 "$f" 2>/dev/null || rm -f "$f"
-done < <(find "$TMP/stage" -type f | sort -V)
+done < <(find "$TMP/stage" -type f -print0 | sort -zV)
 
 if (( CANCELED )); then
   st_final "⏹ Job ${JOB_ID} đã hủy khi đang upload: ${up_ok} file đã lên ${DEST_TXT}, phần còn lại bị bỏ."
