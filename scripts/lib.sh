@@ -92,3 +92,29 @@ check_cancel() {
   r="$(curl -fsS --max-time 8 "${WORKER_URL%/}/job-state?job=${JOB_ID}&sig=${sig}" 2>/dev/null || true)"
   [[ "$r" == "cancel" ]]
 }
+
+# tdl_pct <log>: % của file đang tải, lấy từ log tiến độ của tdl (go-pretty: "<tên> <12.3%> [thanh] [...]").
+# Chỉ tracker đang chạy mới có dấu %, file đã xong hiện "done!" nên số % cuối cùng chính là file hiện tại.
+tdl_pct() {
+  tail -c 6000 "$1" 2>/dev/null | tr '\r' '\n' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' \
+    | grep -Eo '[0-9]{1,3}(\.[0-9]+)?%' | tail -1 | tr -d '%' || true
+}
+
+# report_job <file_json>: báo Worker thư mục đã lưu (để lần sau hỏi "đã tải ở album N"). Ký HMAC bằng TG_BOT_TOKEN
+# (cùng cách /job-state). Lỗi mạng chỉ cảnh báo, không làm hỏng job.
+report_sig() { # report_sig <job> <file>
+  python3 -c 'import hmac,hashlib,os,sys;b=open(sys.argv[2],"rb").read();print(hmac.new(os.environ["TG_BOT_TOKEN"].encode(),("report:"+sys.argv[1]+"\n").encode()+b,hashlib.sha256).hexdigest())' "$1" "$2"
+}
+report_job() {
+  local f="$1" sig i r
+  [[ -n "${WORKER_URL:-}" && -n "${TG_BOT_TOKEN:-}" && -n "${JOB_ID:-}" ]] || { echo "::notice::bỏ qua báo cáo thư mục (thiếu WORKER_URL/TG_BOT_TOKEN)"; return 0; }
+  sig="$(report_sig "$JOB_ID" "$f" 2>/dev/null)" || return 0
+  for i in 1 2 3; do
+    r="$(curl -sS --max-time 15 -X POST -H "x-sig: $sig" -H 'content-type: application/json' --data-binary "@$f" \
+      "${WORKER_URL%/}/job-report" 2>/dev/null || true)"
+    case "$r" in ok*|dup) echo "đã ghi nhớ thư mục cho các link ($r)"; return 0 ;; esac
+    sleep 2
+  done
+  echo "::warning::không báo được thư mục cho Worker (lần sau bot sẽ không nhớ link này)"
+  return 0
+}

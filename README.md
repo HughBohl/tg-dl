@@ -37,11 +37,11 @@ Gốc trên Drive: `MyDrive/Tlg` (biến repo `DRIVE_ROOT`, mặc định `Tlg`)
 - Session ghi ra file chmod 600 của `tdlrun`, xóa bằng `shred` ở bước `always()`. File tải về cũng bị shred sau khi upload.
 - Mọi action ghim theo SHA; `permissions: {}` mặc định, job chỉ có `contents: read`; không persist credentials.
 - Đầu vào kiểm tra 2 lớp (Worker + `scripts/prepare.sh`): chỉ link `t.me`, khoảng ≤ 50, ≤ 60 link/lượt, chặn `..`, `:`, `\`, ký tự điều khiển.
-- Worker: kiểm tra secret-token webhook (sinh từ HMAC của bot token), chỉ các ID trong `OWNER_ID` (danh sách cách nhau bởi dấu phẩy) trong chat riêng, người khác bị im lặng; trả lời đúng cuộc chat đã gửi lệnh; chống trùng update và link (7 ngày, `/force` để tải lại); giới hạn 30 link/ngày; hàng chờ + khóa tuần tự (chỉ 1 job tải tại một thời điểm, cron mỗi phút đẩy job kế tiếp).
+- Worker: kiểm tra secret-token webhook (sinh từ HMAC của bot token), chỉ các ID trong `OWNER_ID` (danh sách cách nhau bởi dấu phẩy) trong chat riêng, người khác bị im lặng; trả lời đúng cuộc chat đã gửi lệnh; chống trùng update; nhớ link đã tải ở đâu (xem mục *Link đã tải*); link đang xếp hàng/đang tải không nhận lại; giới hạn 30 link/ngày; hàng chờ + khóa tuần tự (chỉ 1 job tải tại một thời điểm, cron mỗi phút đẩy job kế tiếp).
 - Timeout: job 180 phút, mỗi link 45 phút, upload có retry/timeout. Lỗi/hủy đều báo về Telegram.
 
 ## Lệnh bot
-Gửi link (hoặc nhiều link trong 1 tin, hoặc khoảng `/1521-1530`) · `/main <link>` · `/sub <link>` · `/force <link>` · `/cd <path>` (một lần) · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` (tính từ `Tlg`) · `/status` · `/cancel` · `/help`
+Gửi link (hoặc nhiều link trong 1 tin, hoặc khoảng `/1521-1530`) · `/main <link>` · `/sub <link>` · `/force <link>` (tải luôn, không hỏi) · `/cd <path>` (một lần) · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` (tính từ `Tlg`) · `/status` · `/cancel` · `/help`
 
 ## Việc còn lại (theo thứ tự)
 
@@ -90,4 +90,13 @@ Thu hồi bất cứ lúc nào: Telegram → Cài đặt → Thiết bị.
 `rclone config` → tạo remote tên **`gdrive`**, loại `drive`. **Lưu ý scope:** bot phải *thấy* các album đã có (vd. `album/17`) để tính số mới, nên **không dùng `drive.file`** (scope này chỉ thấy file do chính rclone tạo, sẽ khiến số album bị đếm lại từ 1). Dùng scope **`drive`** (toàn quyền Drive) và nên thu hẹp bằng `root_folder_id` = ID thư mục `Tlg` (khi đó đặt biến repo `DRIVE_ROOT` = `.`), hoặc dùng client_id riêng. Dán toàn bộ nội dung `rclone.conf` vào secret `RCLONE_CONF`.
 
 ### Thử nghiệm
-Actions → tg-dl → Run workflow → mode `selftest` (không cần secret): build tdl, kiểm tra sandbox mạng, rồi chạy **E2E giả lập** (`test/e2e.sh`): tdl giả + Drive cục bộ, kiểm tra chia đơn lẻ/album, đánh số `N`, tên Unicode, NFD, đụng tên `_2`, dự phòng sub→main, thư mục tuỳ chọn, tin không có media, lỗi lạ. Worker có `worker/test.mjs` (`node worker/test.mjs`): kiểm tra chủ bot, nút Hủy, `/cd` một lần, nhóm link, chữ ký `/job-state`.
+Actions → tg-dl → Run workflow → mode `selftest` (không cần secret): build tdl, kiểm tra sandbox mạng, rồi chạy **E2E giả lập** (`test/e2e.sh`): tdl giả + Drive cục bộ, kiểm tra chia đơn lẻ/album, đánh số `N`, tên Unicode, NFD, đụng tên `_2`, dự phòng sub→main, thư mục tuỳ chọn, tin không có media, lỗi lạ. Worker có `worker/test.mjs` (`node worker/test.mjs`): kiểm tra chủ bot, nút Hủy, `/cd` một lần, nhóm link, chữ ký `/job-state` và `/job-report`, hỏi/nút ✅ Có ❌ Không (một lần, hết hạn, bấm đúp, nhiều link, khoảng link).
+E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra workflow báo đúng thư mục và ký HMAC đúng.
+
+## Link đã tải
+- Sau khi upload xong, workflow gọi `POST /job-report` của Worker (ký HMAC-SHA256 bằng `TG_BOT_TOKEN`, cùng cách với `/job-state`, không cần secret mới; mỗi job chỉ nhận 1 lần). Worker ghi vào KV `done:<c/id/msg | u/tên/msg>` = thư mục, loại, ngày — không hết hạn. Với link `t.me/c/...`, các tin cùng album (suy từ tên file tdl) cũng được ghi.
+- Gửi lại link đã tải → bot trả lời "Đã tải và lưu tại album 17 (dd/mm/yyyy) – bạn có muốn tải mới không?" + nút **✅ Có** / **❌ Không**.
+  **Có** = tải lại vào album MỚI (`album/<max+1>`, kể cả link vốn ở `đơn lẻ`); **Không** = bỏ qua.
+- Nhiều link / khoảng link, một số đã tải: hỏi 1 lần, liệt kê link trùng và thư mục. **Có** = tải cả tin vào 1 album mới; **Không** = chỉ tải link chưa tải (nhiều hơn 1 link → 1 album mới), không còn gì thì thôi.
+- Nút chỉ chủ bot bấm được, dùng 1 lần, hết hạn sau 24 giờ ("hết hạn"), bấm đúp không tạo job thứ hai (job id cố định theo yêu cầu). `/force` bỏ qua câu hỏi. Giới hạn ngày và 1 job/lần giữ nguyên (tính khi bấm Có).
+- Link đang nằm trong hàng chờ hoặc đang tải: bot báo đang xử lý, không hỏi.

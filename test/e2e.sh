@@ -12,6 +12,12 @@ cat > "$BASE/rclone.conf" <<RC
 type = alias
 remote = $FD
 RC
+# Worker giả: kiểm tra chữ ký báo cáo và lưu lại để so sánh
+export TG_BOT_TOKEN="123456:E2E-FAKE-TOKEN"
+REPORTS="$BASE/reports"
+python3 "$ROOT/test/mock_worker.py" 18765 "$REPORTS" & MOCK=$!
+trap 'kill $MOCK 2>/dev/null || true' EXIT
+for _ in $(seq 1 20); do curl -fsS --max-time 2 "http://127.0.0.1:18765/x" >/dev/null 2>&1 || [[ $? -eq 22 ]] && break; sleep 0.3; done
 SESS="$(printf '{"default":{"session":"eA=="}}' | base64 -w0)"
 nfd() { python3 -c 'import sys,unicodedata;print(unicodedata.normalize("NFD",sys.argv[1]))' "$1"; }
 # Drive có sẵn: album 17 (và thư mục không phải số), đơn lẻ dạng NFD
@@ -19,7 +25,7 @@ mkdir -p "$FD/Tlg/album/17" "$FD/Tlg/album/abc" "$FD/Tlg/$(nfd 'đơn lẻ')"
 fail=0; n=0
 run() { # run <mô tả> <links_json> <account> <group> <folder> -> in mã thoát
   n=$((n+1)); local out rc
-  out="$(RUNNER_TEMP="$BASE/run$n" GITHUB_WORKSPACE="$BASE" JOB_ID="e2e$n" CHAT_ID="" LINKS="$2" ACCOUNT="$3" GROUP="$4" FOLDER="$5" \
+  out="$(RUNNER_TEMP="$BASE/run$n" GITHUB_WORKSPACE="$BASE" JOB_ID="e2e$n" WORKER_URL="http://127.0.0.1:18765" CHAT_ID="" LINKS="$2" ACCOUNT="$3" GROUP="$4" FOLDER="$5" \
     DRIVE_ROOT=Tlg DL_DELAY=0s TDL_SESSION_SUB="$SESS" TDL_SESSION_MAIN="$SESS" CONF_RCLONE="$(cat "$BASE/rclone.conf")" \
     bash "$ROOT/scripts/download.sh" 2>&1)"; rc=$?
   echo "--- [$n] $1 (rc=$rc)"; echo "$out" | tail -6
@@ -79,6 +85,21 @@ expect "không tạo thư mục mới" '[[ "$(dirs | wc -l)" == "$before" ]]'
 # 9) lỗi lạ -> báo lỗi, không upload
 run "lỗi tdl lạ" "$(L 6)" auto false ""
 expect "rc!=0" '[[ $LAST_RC -ne 0 ]]'
+
+# 10) báo cáo thư mục cho Worker (chữ ký đúng, link -> thư mục, tin cùng album)
+rep() { jq -r "$2" "$REPORTS/e2e$1.json" 2>/dev/null; }
+expect "job1 báo: đơn lẻ" '[[ "$(rep 1 .kind)" == single && "$(rep 1 .folder)" == "đơn lẻ" ]]'
+expect "job3 báo: album/18 + 3 tin (2,21,22)" '[[ "$(rep 3 .folder)" == "album/18" && "$(rep 3 "[.items[0].pairs[].m]|sort|join(\",\")")" == "2,21,22" ]]'
+expect "job4 (link 3 không media) chỉ báo link 5" '[[ "$(rep 4 ".items|length")" == 1 && "$(rep 4 ".items[0].link")" == "https://t.me/c/123456/5" ]]'
+expect "job5 báo album/20 với 3 link" '[[ "$(rep 5 .folder)" == "album/20" && "$(rep 5 ".items|length")" == 3 ]]'
+expect "thư mục tuỳ chọn được báo là custom" '[[ "$(rep 8 .kind)" == custom && "$(rep 8 .folder)" == "album/17" ]]'
+expect "job lỗi/không media không báo gì" '[[ ! -e "$REPORTS/e2e10.json" && ! -e "$REPORTS/e2e11.json" ]]'
+# bộ đọc % tiến độ: lấy % của tracker đang chạy (khung go-pretty), bỏ qua "done!"
+source "$ROOT/scripts/lib.sh"
+printf 'a.mp4  10.0%% [=>   ] [1MiB in 1s]\n\x1b[1A\x1b[Ka.mp4 done!\n\x1b[1A\x1b[Kb.mp4  42.7%% [===>  ] [3MiB in 2s; 1MiB/s]\n' > "$BASE/pct.log"
+expect "tdl_pct đọc 42" '[[ "$(tdl_pct "$BASE/pct.log")" == "42.7" ]]'
+printf '' > "$BASE/pct0.log"
+expect "tdl_pct log rỗng -> rỗng" '[[ -z "$(tdl_pct "$BASE/pct0.log")" ]]'
 
 echo; echo "Cây thư mục kết quả:"; (cd "$FD" && find . | sort | head -60)
 echo "$fail" > "$BASE/fail"

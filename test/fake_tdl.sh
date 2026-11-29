@@ -13,16 +13,19 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$link" == "version" || -z "$link" ]] && { echo "fake tdl"; exit 0; }
 msg="${link##*/}"; chat="123456"
-mk() { # mk <tên> <kích thước KB>
-  printf 'x' > "$dir/${chat}_${msg}_$1.tmp"
-  printf '\r 10%%\r 55%%\r 100%%\n'
-  head -c "$(( $2 * 1024 ))" /dev/zero > "$dir/${chat}_${msg}_$1.tmp"
+mk() { # mk <tên> <kích thước KB> [id tin nhắn của file, mặc định = msg]
+  local id="${3:-$msg}"
+  printf 'x' > "$dir/${chat}_${id}_$1.tmp"
+  # mô phỏng khung tiến độ của go-pretty: lùi dòng + xóa dòng, rồi "<tên>  <%>  [thanh]  [thống kê]"
+  printf '%s  10.0%% [=>        ] [1.0KiB in 1s; 1.0KiB/s]\n' "$1"
+  printf '\x1b[1A\x1b[K%s done!\n\x1b[1A\x1b[K\x1b[1A\x1b[K%s  55.5%% [=====>    ] [2.0KiB in 1s]\n' "$1" "$1"
+  head -c "$(( $2 * 1024 ))" /dev/zero > "$dir/${chat}_${id}_$1.tmp"
   sleep 1
-  mv "$dir/${chat}_${msg}_$1.tmp" "$dir/${chat}_${msg}_$1"
+  mv "$dir/${chat}_${id}_$1.tmp" "$dir/${chat}_${id}_$1"
 }
 case "$msg" in
   1) mk "ảnh đẹp.jpg" 4 ;;
-  2) mk a.jpg 4; mk b.mp4 8; sleep 2; mk c.jpg 4 ;;
+  2) mk a.jpg 4; mk b.mp4 8 21; sleep 2; mk c.jpg 4 22 ;;
   3) : ;;
   4) if [[ "$sess" == sess_sub.json ]]; then echo "rpc error: CHANNEL_PRIVATE" >&2; exit 1; fi; mk secret.mp4 8 ;;
   5) mk clip.mp4 8 ;;

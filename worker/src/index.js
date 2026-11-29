@@ -8,12 +8,15 @@ const MAX_RANGE = 50;
 const LOCK_GRACE_MS = 120_000; // sau khi dispatch, coi như đang chạy 2 phút dù GitHub chưa hiện run
 const STALE_ACTIVE_MS = 4 * 3600_000;
 const JOB_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const PID_RE = /^[a-z0-9]{8,16}$/;
+const PENDING_TTL = 86400; // nút hỏi "tải lại?" hết hạn sau 24 giờ
 
 const root = (env) => (env.DRIVE_ROOT_NAME || "Tlg");
 
 const HELP = `🤖 tg-dl – tải media Telegram lên Drive (chỉ ảnh/video, không lưu văn bản)
 
-Gửi link tin nhắn. Bot tự chia thư mục:
+Gửi link tin nhắn. Nếu link đã từng tải, bot báo đã lưu ở đâu và hỏi bạn có muốn tải mới (vào album mới) không.
+Bot tự chia thư mục:
 • 1 link, tin chỉ có 1 ảnh/video → Tlg/đơn lẻ
 • 1 link, tin là album (nhiều ảnh/video) → Tlg/album/<số mới> (số lớn nhất + 1)
 • Nhiều link trong CÙNG 1 tin nhắn (cách nhau bằng dấu cách hoặc xuống dòng) → coi là 1 album, luôn vào Tlg/album/<số mới>
@@ -21,7 +24,7 @@ Gửi link tin nhắn. Bot tự chia thư mục:
 
 /main <link…>  – ép dùng tài khoản chính
 /sub <link…>   – chỉ dùng tài khoản phụ
-/force <link…> – tải lại cả link đã tải trong 7 ngày
+/force <link…> – tải luôn, không hỏi dù link đã tải trước đây
 
 Chọn thư mục thủ công:
 /cd <đường dẫn> – CHỈ áp dụng cho lần tải kế tiếp (vd: /cd album/17 để thêm vào album 17), tính từ thư mục gốc
@@ -42,6 +45,7 @@ export default {
       if (req.method === "POST" && url.pathname === "/webhook") return await webhook(req, env, ctx);
       if (req.method === "GET" && url.pathname === "/setup") return await setup(req, env);
       if (req.method === "GET" && url.pathname === "/job-state") return await jobState(url, env);
+      if (req.method === "POST" && url.pathname === "/job-report") return await jobReport(req, env);
       if (url.pathname === "/") return new Response("ok");
       return new Response("not found", { status: 404 });
     } catch (e) {
@@ -214,6 +218,32 @@ function parseCancelData(d) {
 }
 
 const newJobId = () => `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const newPid = () => {
+  const b = crypto.getRandomValues(new Uint8Array(8));
+  return [...b].map((x) => (x % 36).toString(36)).join("");
+};
+
+// Khóa chuẩn hóa của 1 link: "c/<id>/<msg>" hoặc "u/<tên_thường>/<msg>". Link chủ đề (c/<id>/<topic>/<msg>) cũng về "c/<id>/<msg>".
+function linkKey(link) {
+  const m = /^https?:\/\/(?:t|telegram)\.me\/(?:c\/(\d{5,20})(?:\/\d{1,10})?|([A-Za-z][A-Za-z0-9_]{3,31}))\/(\d{1,10})$/.exec(String(link || ""));
+  if (!m) return "";
+  return m[1] ? `c/${m[1]}/${parseInt(m[3], 10)}` : `u/${m[2].toLowerCase()}/${parseInt(m[3], 10)}`;
+}
+const doneKey = (key) => `done:${key}`;
+
+// Tên thư mục để hiển thị: "album/17" -> "album 17".
+function prettyFolder(f) {
+  f = String(f || "").normalize("NFC");
+  if (!f) return "(không rõ thư mục)";
+  const m = /^album\/(\d+)$/i.exec(f);
+  return m ? `album ${m[1]}` : f;
+}
+const fmtDate = (ms) => {
+  if (!ms) return "";
+  const d = new Date(ms + 7 * 3600_000).toISOString();
+  return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+};
+const shortLink = (l) => String(l).replace(/^https?:\/\//, "");
 
 // ---------------- routes ----------------
 async function jobState(url, env) {
@@ -222,6 +252,44 @@ async function jobState(url, env) {
   const sig = url.searchParams.get("sig") || "";
   if (!JOB_RE.test(job) || !safeEq(sig, await jobSig(env, job))) return new Response("forbidden", { status: 403 });
   return new Response((await env.STATE.get(`cancel:${job}`)) ? "cancel" : "ok", { headers: { "cache-control": "no-store" } });
+}
+
+// Workflow báo kết quả (đã upload xong) để Worker ghi nhớ "link nào đã lưu ở đâu".
+// Xác thực: x-sig = HMAC-SHA256(bot_token, "report:<job_id>\n<thân yêu cầu>"), cùng cách ký như /job-state.
+async function jobReport(req, env) {
+  if (!env.TG_BOT_TOKEN) return new Response("not configured", { status: 503 });
+  const raw = await req.text();
+  if (raw.length > 200_000) return new Response("too large", { status: 413 });
+  let b;
+  try { b = JSON.parse(raw); } catch { return new Response("bad request", { status: 400 }); }
+  const job = b && typeof b.job_id === "string" ? b.job_id : "";
+  if (!JOB_RE.test(job)) return new Response("bad request", { status: 400 });
+  const want = await hmacHex(env.TG_BOT_TOKEN, `report:${job}\n${raw}`);
+  if (!safeEq(req.headers.get("x-sig") || "", want)) return new Response("forbidden", { status: 403 });
+  if (await env.STATE.get(`reported:${job}`)) return new Response("dup"); // chỉ nhận 1 lần mỗi job
+  let folder;
+  try { folder = cleanPath(b.folder); } catch { return new Response("bad folder", { status: 400 }); }
+  const kind = ["album", "single", "custom"].includes(b.kind) ? b.kind : "custom";
+  const items = Array.isArray(b.items) ? b.items.slice(0, 200) : [];
+  const now = Date.now();
+  const keys = new Set();
+  for (const it of items) {
+    const key = linkKey(it && it.link);
+    if (!key) continue;
+    keys.add(key);
+    // Tin trong cùng album (tdl --group) cũng coi như đã tải: chỉ suy ra được với link c/<id>/…, vì tên file chứa DialogID.
+    const cm = /^c\/(\d+)\//.exec(key);
+    if (cm && Array.isArray(it.pairs)) {
+      for (const pr of it.pairs.slice(0, 100)) {
+        const d = String((pr && pr.d) ?? "").replace(/^-100/, "");
+        const mid = Number(pr && pr.m);
+        if (d === cm[1] && Number.isInteger(mid) && mid > 0 && mid < 1e10) keys.add(`c/${cm[1]}/${mid}`);
+      }
+    }
+  }
+  for (const k of keys) await putJSON(env, doneKey(k), { f: folder, k: kind, d: now, j: job });
+  await env.STATE.put(`reported:${job}`, "1", { expirationTtl: 7 * 86400 });
+  return new Response(`ok ${keys.size}`);
 }
 
 async function setup(req, env) {
@@ -317,9 +385,16 @@ async function cancelJob(env, jobId) {
   return "running";
 }
 
+function parseDupData(d) {
+  const m = /^([yn]):([a-z0-9]{8,16})$/.exec(String(d || ""));
+  return m && PID_RE.test(m[2]) ? { yes: m[1] === "y", pid: m[2] } : null;
+}
+
 async function onCallback(env, cb, chatId) {
-  const jobId = parseCancelData(cb.data);
   const answer = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text }).catch(() => {});
+  const dup = parseDupData(cb.data);
+  if (dup) return onDupCallback(env, cb, chatId, dup, answer);
+  const jobId = parseCancelData(cb.data);
   if (!jobId) return answer("Nút không hợp lệ.");
   if (configured(env).length) return answer("Bot chưa cấu hình xong.");
   const res = await cancelJob(env, jobId);
@@ -331,6 +406,37 @@ async function onCallback(env, cb, chatId) {
   if (res === "running" && cb.message) {
     await editStatus(env, chatId, String(cb.message.message_id), `⏹ Đang hủy job ${jobId}… (xóa file đã tải, chưa upload gì thêm)`);
   }
+}
+
+// Bấm ✅ Có / ❌ Không trên câu hỏi "link đã tải, tải mới không?". Dùng 1 lần, hết hạn sau 24 giờ.
+async function onDupCallback(env, cb, chatId, { yes, pid }, answer) {
+  if (configured(env).length) return answer("Bot chưa cấu hình xong.");
+  const msgId = cb.message ? String(cb.message.message_id) : "";
+  if (await env.STATE.get(`claimed:${pid}`)) return answer("Bạn đã chọn rồi.");   // bấm đúp / bấm lại
+  const p = await getJSON(env, `pending:${pid}`, null);
+  if (!p) {
+    await answer("Yêu cầu này đã hết hạn.");
+    await editStatus(env, chatId, msgId, "⌛ Yêu cầu này đã hết hạn (quá 24 giờ). Hãy gửi lại link nếu vẫn muốn tải.");
+    return;
+  }
+  if (String(p.chat_id) !== String(chatId) || (p.msg_id && msgId && String(p.msg_id) !== msgId)) return answer("Nút không hợp lệ.");
+  // Nhận phần việc ngay: đánh dấu đã dùng + xóa yêu cầu trước khi làm gì khác (an toàn khi bấm đúp).
+  await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
+  await env.STATE.delete(`pending:${pid}`);
+  const dupSet = new Set(p.dups);
+  const links = yes ? p.links : p.links.filter((l) => !dupSet.has(l));
+  if (!links.length) {
+    await answer("Đã bỏ qua.");
+    await editStatus(env, chatId, msgId, "⏭ Đã bỏ qua, không tải gì.");
+    return;
+  }
+  await answer(yes ? "Đang xếp hàng tải mới…" : "Chỉ tải phần chưa tải…");
+  const group = yes ? true : links.length > 1;
+  const note = yes
+    ? `🔁 Tải mới ${links.length} link vào album mới.`
+    : `⏭ Bỏ qua ${p.links.length - links.length} link đã tải, tải ${links.length} link còn lại.`;
+  const r = await enqueue(env, { chatId, links, account: p.account, group, jobId: `j${pid}`, reuseMsgId: msgId, note });
+  if (!r.ok) await editStatus(env, chatId, msgId, r.text);
 }
 
 // ---------------- lệnh ----------------
@@ -382,39 +488,96 @@ async function handle(env, msg, chatId) {
   if (links.length > maxPer) return reply(`❌ Quá nhiều link (${links.length}), tối đa ${maxPer} mỗi lần.`);
   if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
 
-  // chống trùng (7 ngày) trừ khi /force
-  const skipped = [];
+  // Link đang xếp hàng/đang tải thì không nhận lại; link đã tải xong thì hỏi lại (trừ khi /force).
+  let note = "";
   if (cmd !== "force") {
-    const fresh = [];
-    for (const l of links) ((await env.STATE.get(`seen:${l}`)) ? skipped : fresh).push(l);
-    links = fresh;
+    const busy = await inflightMap(env);
+    const busyLinks = links.filter((l) => busy.has(linkKey(l)));
+    if (busyLinks.length) {
+      links = links.filter((l) => !busy.has(linkKey(l)));
+      const jobs = [...new Set(busyLinks.map((l) => busy.get(linkKey(l))))].join(", ");
+      if (!links.length) return reply(`⏳ ${busyLinks.length === 1 ? "Link này" : `Cả ${busyLinks.length} link này`} đang trong hàng chờ/đang tải (job ${jobs}). Chờ job xong rồi gửi lại nếu cần.`);
+      note = `⏳ Bỏ qua ${busyLinks.length} link đang trong hàng chờ/đang tải (job ${jobs}).`;
+    }
+    const recs = await Promise.all(links.map(async (l) => [l, await getJSON(env, doneKey(linkKey(l)), null)]));
+    const dups = recs.filter(([, r]) => r).map(([l, r]) => ({ link: l, rec: r }));
+    if (dups.length) return askDup(env, chatId, { links, dups, account, group: plan.group, note });
   }
-  if (!links.length) return reply(`⏭ Tất cả ${skipped.length} link đã gửi trong 7 ngày qua. Dùng /force <link> để tải lại.`);
+  const r = await enqueue(env, { chatId, links, account, group: plan.group, note });
+  if (!r.ok) return reply(r.text);
+}
 
-  // giới hạn mỗi ngày
+// Hỏi người dùng có muốn tải lại link đã tải không (nút ✅ Có / ❌ Không, hết hạn sau 24 giờ).
+async function askDup(env, chatId, { links, dups, account, group, note }) {
+  const pid = newPid();
+  const rest = links.length - dups.length;
+  const lines = dups.slice(0, 10).map(({ link, rec }) =>
+    `• ${shortLink(link)} → ${prettyFolder(rec.f)}${rec.d ? ` (${fmtDate(rec.d)})` : ""}`);
+  if (dups.length > 10) lines.push(`… và ${dups.length - 10} link khác`);
+  let text;
+  if (links.length === 1) {
+    const { rec } = dups[0];
+    text = `📂 Đã tải và lưu tại ${prettyFolder(rec.f)}${rec.d ? ` (${fmtDate(rec.d)})` : ""} – bạn có muốn tải mới không?\n${shortLink(dups[0].link)}\n\n✅ Có = tải lại vào album mới\n❌ Không = bỏ qua`;
+  } else {
+    text = `📂 ${dups.length}/${links.length} link đã được tải trước đây:\n${lines.join("\n")}\n\nBạn có muốn tải mới không?\n` +
+      `✅ Có = tải cả ${links.length} link vào 1 album mới\n❌ Không = ${rest > 0 ? `chỉ tải ${rest} link chưa tải${rest > 1 ? " (vào 1 album mới)" : ""}` : "bỏ qua, không tải gì"}`;
+  }
+  if (note) text += `\n${note}`;
+  const kb = { inline_keyboard: [[{ text: "✅ Có", callback_data: `y:${pid}` }, { text: "❌ Không", callback_data: `n:${pid}` }]] };
+  // Lưu yêu cầu trước khi gửi để nút bấm được ngay.
+  const entry = { chat_id: chatId, links, dups: dups.map((x) => x.link), account, group, msg_id: "", created: Date.now() };
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: PENDING_TTL });
+  const r = await tg(env, "sendMessage", { chat_id: String(chatId), text: text.slice(0, 4000), reply_markup: kb, disable_web_page_preview: true });
+  const j = await r.json().catch(() => ({}));
+  const mid = j && j.result && j.result.message_id ? String(j.result.message_id) : "";
+  if (!mid) { await env.STATE.delete(`pending:${pid}`); return; }
+  entry.msg_id = mid;
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: PENDING_TTL });
+}
+
+// Link nào đang xếp hàng hoặc đang chạy: Map<khóa link, job_id>.
+async function inflightMap(env) {
+  const m = new Map();
+  const q = await getJSON(env, "queue", []);
+  for (const j of q) for (const l of j.links || []) m.set(linkKey(l), j.job_id);
+  const act = await getJSON(env, "active", null);
+  if (act && act.job_id && Array.isArray(act.links)) {
+    let live = Date.now() - act.at < LOCK_GRACE_MS;
+    if (!live && !configured(env).length) {
+      try { live = (await activeRuns(env)).some((x) => (x.display_title || "").includes(act.job_id)); } catch { live = false; }
+    }
+    if (live) for (const l of act.links) m.set(linkKey(l), act.job_id);
+  }
+  m.delete("");
+  return m;
+}
+
+// Xếp 1 job vào hàng chờ (giới hạn ngày, thư mục /cd một lần, tin trạng thái có nút Hủy) rồi chạy nếu rảnh.
+async function enqueue(env, { chatId, links, account, group, jobId, reuseMsgId, note }) {
+  const id = jobId || newJobId();
+  const q = await getJSON(env, "queue", []);
+  const act = await getJSON(env, "active", null);
+  if (q.some((j) => j.job_id === id) || (act && act.job_id === id)) return { ok: false, text: "Yêu cầu này đã được xếp hàng rồi." };
   const dk = `count:${today()}`;
   const used = parseInt((await env.STATE.get(dk)) || "0", 10);
   if (used + links.length > limit(env)) {
-    return reply(`🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${links.length}.`);
+    return { ok: false, text: `🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${links.length}.` };
   }
   await env.STATE.put(dk, String(used + links.length), { expirationTtl: 3 * 86400 });
-  for (const l of links) await env.STATE.put(`seen:${l}`, "1", { expirationTtl: 7 * 86400 });
 
   const dest = (await env.STATE.get("dest")) || "";
   if (dest) await env.STATE.delete("dest"); // /cd chỉ áp dụng một lần
-  const job = {
-    job_id: newJobId(), links, account, folder: dest, group: plan.group, chat_id: chatId,
-    msg_id: "", created: Date.now(), attempts: 0,
-  };
-  const q = await getJSON(env, "queue", []);
+  const job = { job_id: id, links, account, folder: dest, group: !!group, chat_id: chatId, msg_id: "", created: Date.now(), attempts: 0 };
   q.push(job);
   const where = dest ? `${root(env)}/${dest}` : (job.group ? `${root(env)}/album/<số mới>` : `${root(env)} (tự chia: đơn lẻ / album)`);
   const head = `📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account})\n📁 ${where}` +
-    (skipped.length ? `\n⏭ Bỏ qua ${skipped.length} link trùng (dùng /force để tải lại).` : "") +
+    (note ? `\n${note}` : "") +
     (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : "\n⏳ Đang chờ khởi động…");
-  job.msg_id = await sendStatus(env, chatId, head, job.job_id);
+  if (reuseMsgId) { job.msg_id = reuseMsgId; await editStatus(env, chatId, reuseMsgId, head, job.job_id); }
+  else job.msg_id = await sendStatus(env, chatId, head, job.job_id);
   await putJSON(env, "queue", q);
   await pump(env);
+  return { ok: true };
 }
 
 async function modeText(env) {
@@ -466,7 +629,7 @@ async function pump(env) {
   if (r.status === 204) {
     q.shift();
     await putJSON(env, "queue", q);
-    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: job.links.length, chat_id: job.chat_id, msg_id: job.msg_id });
+    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: job.links.length, links: job.links, chat_id: job.chat_id, msg_id: job.msg_id });
     await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n🔗 ${job.links.length} link`, job.job_id);
     return;
   }
@@ -521,4 +684,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig };
+export { extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData };

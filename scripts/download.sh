@@ -107,7 +107,7 @@ monitor() { # monitor <thư mục tdl> <log> <chỉ số link> <số file đã c
     local nf cur pct
     nf="$(sudo find "$dir" -type f ! -name '*.tmp' 2>/dev/null | wc -l)"
     cur="$(sudo find "$dir" -type f -name '*.tmp' -printf '%T@ %f\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- | sed 's/\.tmp$//')"
-    pct="$(tail -c 6000 "$log" 2>/dev/null | tr '\r' '\n' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -Eo '[0-9]{1,3}(\.[0-9]+)?%' | tail -1 | tr -d '%' || true)"
+    pct="$(tdl_pct "$log")"
     FILES_DONE=$(( base + nf )); CUR_NAME="$cur"; CUR_PCT="${pct%%.*}"; CUR_PCT="${CUR_PCT:-0}"
     (( CUR_PCT > 100 )) && CUR_PCT=100
     PHASE=download; push
@@ -119,7 +119,7 @@ monitor() { # monitor <thư mục tdl> <log> <chỉ số link> <số file đã c
   done
 }
 
-ok=0; bad=0; declare -A DEAD=(); FAILMSG=()
+ok=0; bad=0; declare -A DEAD=(); declare -A IDS=(); declare -A LUP_OK=() LUP_BAD=(); FAILMSG=()
 total_files=0; CANCELED=0
 for ((i=0; i<N; i++)); do
   link="${L[$i]}"; n=$((i+1))
@@ -143,6 +143,11 @@ for ((i=0; i<N; i++)); do
     rc=$?
     set -e
     kill "$mon" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
+    # Mẫu định dạng tiến độ của tdl (đã che tên file) để kiểm tra bộ đọc % khi cần.
+    echo "::group::tdl link ${n} (${a}) rc=${rc}: mẫu log tiến độ"
+    tail -c 1500 "$log" | tr '\r' '\n' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -4 \
+      | sed -E 's/^.*[[:space:]]([0-9]{1,3}(\.[0-9])?%.*)$/<tên file> \1/' | cut -c1-160 || true
+    echo "::endgroup::"
     if [[ -f "$TMP/cancelled" ]]; then CANCELED=1; break; fi
     if (( rc == 0 )); then done_ok="$a"; break; fi
     if grep -Eq "$AUTH_RE" "$log"; then DEAD[$a]=1; reason="session '$a' hết hạn/bị thu hồi, cần đăng nhập lại"; continue; fi
@@ -164,6 +169,8 @@ for ((i=0; i<N; i++)); do
   sudo chown -R "$(id -u):$(id -g)" "$stage"; sudo rm -rf "$d"
   nf=$(find "$stage" -type f | wc -l)
   if (( nf == 0 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: tin này không có media"); rm -rf "$stage"; continue; fi
+  # tên file tdl: <DialogID>_<MessageID>_<tên>; ghi lại để biết các tin cùng album cũng đã được tải
+  IDS[$n]="$(find "$stage" -type f -printf '%f\n' | sed -nE 's/^-?([0-9]+)_([0-9]+)_.*/\1 \2/p' | sort -u || true)"
   ok=$((ok+1)); total_files=$((total_files+nf)); FILES_DONE=$total_files
   push force
   if (( n < N )); then sleep 3; fi
@@ -191,17 +198,17 @@ PHASE=upload; DEST_TXT="Drive"; UP_TOTAL=$total_files; UP_DONE=0; push force
 if [[ -n "$CUSTOM" ]]; then
   REL=(); IFS=/ read -r -a REL <<<"$CUSTOM"
   "${RCL[@]}" mkdir "$(dpath "${REL[@]}")" || fatal "không tạo được thư mục '$CUSTOM'."
-  KIND="tuỳ chọn"
+  KIND="tuỳ chọn"; RKIND=custom
 else
   if [[ "$GROUP" == "true" || "$total_files" -ge 2 ]]; then
     ALBUM="$(resolve_dir "" "album")"
     "${RCL[@]}" mkdir "$(dpath "$ALBUM")" || fatal "không tạo được thư mục album."
     NUM="$(next_album_n "$ALBUM")" || fatal "không tạo được thư mục album mới (số thứ tự bị xung đột)."
-    REL=("$ALBUM" "$NUM"); KIND="album #${NUM}"
+    REL=("$ALBUM" "$NUM"); KIND="album #${NUM}"; RKIND=album
   else
     SINGLE="$(resolve_dir "" "đơn lẻ")"
     "${RCL[@]}" mkdir "$(dpath "$SINGLE")" || fatal "không tạo được thư mục 'đơn lẻ'."
-    REL=("$SINGLE"); KIND="đơn lẻ"
+    REL=("$SINGLE"); KIND="đơn lẻ"; RKIND=single
   fi
 fi
 DEST="$(dpath "${REL[@]}")"
@@ -218,14 +225,17 @@ up_ok=0; up_bad=0; bytes=0; img=0; vid=0; oth=0
 while IFS= read -r f; do
   if [[ -f "$TMP/cancelled" ]] || check_cancel; then CANCELED=1; break; fi
   base="$(basename "$f")"; nbase="$(nfc "$base")"
+  ln=""; [[ "$f" =~ /stage/l([0-9]+)/ ]] && ln="${BASH_REMATCH[1]}"
   # shellcheck disable=SC2034
   unique_name "$nbase" TAKEN target
   sz=$(stat -c %s "$f")
   if "${RCL[@]}" copyto "$f" "$DEST/$target" --stats 0 >"$TMP/rc.log" 2>&1; then
     up_ok=$((up_ok+1)); bytes=$((bytes+sz))
+    if [[ -n "$ln" ]]; then LUP_OK[$ln]=$(( ${LUP_OK[$ln]:-0} + 1 )); fi
     case "${base,,}" in *.jpg|*.jpeg|*.png|*.webp|*.gif|*.heic) img=$((img+1)) ;; *.mp4|*.mov|*.mkv|*.webm|*.avi|*.m4v|*.ts) vid=$((vid+1)) ;; *) oth=$((oth+1)) ;; esac
   else
-    up_bad=$((up_bad+1)); FAILMSG+=("upload ${base:0:40}: $(lasterr "$TMP/rc.log")")
+    up_bad=$((up_bad+1)); if [[ -n "$ln" ]]; then LUP_BAD[$ln]=$(( ${LUP_BAD[$ln]:-0} + 1 )); fi
+    FAILMSG+=("upload ${base:0:40}: $(lasterr "$TMP/rc.log")")
   fi
   UP_DONE=$((up_ok+up_bad)); push
   shred -fuz -n 1 "$f" 2>/dev/null || rm -f "$f"
@@ -234,6 +244,22 @@ done < <(find "$TMP/stage" -type f | sort -V)
 if (( CANCELED )); then
   st_final "⏹ Job ${JOB_ID} đã hủy khi đang upload: ${up_ok} file đã lên ${DEST_TXT}, phần còn lại bị bỏ."
   : > "$TMP/notified"; exit 0
+fi
+
+# ---------- ghi nhớ link -> thư mục (chỉ link đã upload đủ, không lỗi) ----------
+RELPATH="$(IFS=/; printf '%s' "${REL[*]}")"; RELPATH="$(nfc "$RELPATH")"
+: > "$TMP/items.jsonl"
+for ((i=0; i<N; i++)); do
+  n=$((i+1))
+  if (( ${LUP_OK[$n]:-0} > 0 && ${LUP_BAD[$n]:-0} == 0 )); then
+    jq -cn --arg link "${L[$i]}" --arg raw "${IDS[$n]:-}" \
+      '{link:$link, pairs:($raw|split("\n")|map(select(length>0)|split(" ")|{d:.[0],m:(.[1]|tonumber)}))}' >> "$TMP/items.jsonl"
+  fi
+done
+if [[ -s "$TMP/items.jsonl" ]]; then
+  jq -cn --arg job "$JOB_ID" --arg folder "$RELPATH" --arg kind "$RKIND" --slurpfile items "$TMP/items.jsonl" \
+    '{job_id:$job, folder:$folder, kind:$kind, items:$items}' > "$TMP/report.json"
+  report_job "$TMP/report.json"
 fi
 
 othtxt=""; if (( oth > 0 )); then othtxt=", ${oth} khác"; fi
