@@ -103,3 +103,10 @@ E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra wor
   "Album mới" = số lớn nhất trên Drive + 1, tính lúc job chạy (Worker không đọc được Drive nên nút ghi "số lớn nhất + 1", tin trạng thái cho biết số thật).
 - Nút chỉ chủ bot bấm được, dùng 1 lần, hết hạn sau 24 giờ ("hết hạn"), bấm đúp không tạo job thứ hai (job id cố định theo yêu cầu). `/force` bỏ qua câu hỏi và tự chia như thường. Link tách được bằng dấu cách, xuống dòng hoặc dấu phẩy.
 - Link đang nằm trong hàng chờ hoặc đang tải: bot báo đang xử lý, không hỏi.
+
+## Bảo mật (tóm tắt)
+- Worker chỉ nghe OWNER_ID trong chat riêng; webhook có secret; /job-state, /job-report ký HMAC; /setup không làm gì khi webhook đang ổn.
+- Mọi tin gửi ra Telegram đều được che token (redact). Token Google trong RCLONE_CONF được `::add-mask::` trong log.
+- rclone chỉ được gọi qua `rclone_safe` (chặn delete/purge/move/sync/…; `--max-delete 0`), upload dùng `--immutable` nên không ghi đè file đã có.
+- Tên file tải về được làm sạch (ký tự điều khiển, ký tự đảo chiều RTL, symlink, tên quá dài). Job có secret chỉ chạy trên nhánh main.
+- Giới hạn: 30 link/ngày, 40 lệnh /ls,/mkdir mỗi ngày.
