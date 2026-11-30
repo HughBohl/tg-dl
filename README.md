@@ -55,10 +55,10 @@ BotFather → `/newbot` → đặt tên → nhận token. Lấy user ID của t�
 | `OWNER_ID` | user ID Telegram, một hoặc nhiều số cách nhau bởi dấu phẩy (vd. `111,222` cho tài khoản chính và phụ). Mọi ID trong danh sách đều dùng được cùng một bot. |
 | `GH_PAT` | PAT ở bước 3 |
 
-### 3. Tạo GitHub fine-grained PAT (đăng nhập HughBohl)
+### 3. Tạo GitHub fine-grained PAT 
 GitHub → Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → Generate new token
 - Token name: `tg-dl-worker`; Expiration: 1 năm (hoặc ngắn hơn)
-- Resource owner: **HughBohl**
+- Resource owner: 
 - Repository access: **Only select repositories** → `tg-dl`
 - Repository permissions: **Actions: Read and write** (Metadata: Read-only tự bật). Không cấp gì khác.
 - Generate → dán vào secret `GH_PAT` của Worker (không gửi qua chat).
