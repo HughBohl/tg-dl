@@ -17,6 +17,7 @@ const BOTAPI_MAX = 20 * 1024 * 1024;   // Bot API getFile chỉ tải được f
 const FWD_QUIET_MS = 4000;             // im lặng 4 giây sau tin cuối -> gom xong
 const FWD_MAX_WAIT_MS = 25000;         // tối đa 25 giây kể từ tin đầu (tránh chờ mãi)
 const FWD_MAX_STORE = 150;             // giữ tối đa 150 tin mỗi đợt (phần dư báo bỏ)
+const DAILY_LIMIT_DEFAULT = 100;       // lượt tải mỗi ngày (có thể đổi bằng biến DAILY_LIMIT)
 const FWD_PER_UNIT = 10;               // hạn mức ngày: 10 ảnh/video chuyển tiếp = 1 lượt (bằng 1 link album)
 const FID_RE = /^[A-Za-z0-9_-]{20,255}$/;
 const FUID_RE = /^[A-Za-z0-9_-]{4,64}$/;
@@ -39,7 +40,7 @@ Gửi link tin nhắn. Bot tự chia thư mục:
   Bấm Album có sẵn rồi nhập 47, ab47 hoặc album 47 (1–99999; chưa có thì tạo). Nhập sai thì hỏi lại. Hết hạn 15 phút, nút chỉ dùng 1 lần.
   Muốn bỏ qua câu hỏi: gửi abNN (vd ab42) ngay trước/sau khi chuyển tiếp hoặc ghi vào ô bình luận lúc chuyển tiếp.
   Từ kênh: tải bản gốc bằng tài khoản phụ. Từ nhóm (không có link gốc): tải qua bot, mỗi file tối đa 20 MB (ảnh luôn được; video lớn hơn → gửi link tin gốc).
-  Chú thích của tin gốc bị bỏ qua. 10 ảnh/video chuyển tiếp tính 1 lượt/ngày.
+  Chú thích của tin gốc bị bỏ qua. 10 ảnh/video chuyển tiếp tính 1 lượt/ngày (tối đa ${DAILY_LIMIT_DEFAULT} lượt/ngày).
 
 📌 Chọn album ngay trong tin: thêm abNN (NN từ 1 đến 99999) cạnh link, vd:
   https://t.me/c/123456/15 ab42   → tải TẤT CẢ link trong tin vào Tlg/album/42 (chưa có thì tạo)
@@ -131,7 +132,7 @@ function safeEq(a, b) {
 }
 
 const today = () => new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10); // UTC+7
-const limit = (env) => parseInt(env.DAILY_LIMIT || "30", 10);
+const limit = (env) => parseInt(env.DAILY_LIMIT || String(DAILY_LIMIT_DEFAULT), 10);
 
 // Che mọi thứ giống secret trước khi gửi ra Telegram hoặc ghi log (phòng lỗi lạ có kèm URL/token).
 function redact(env, s) {

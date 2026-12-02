@@ -69,7 +69,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.includes("/cancel")) return new Response("{}", { status: 202 });
   return new Response("{}", { status: 404 });
 };
-const env = { TG_BOT_TOKEN: "123:ABC", OWNER_ID: "111, 222", GH_PAT: "x", GH_REPO: "HughBohl/tg-dl", GH_WORKFLOW: "download.yml", DAILY_LIMIT: "30", STATE: new KV() };
+const env = { TG_BOT_TOKEN: "123:ABC", OWNER_ID: "111, 222", GH_PAT: "x", GH_REPO: "HughBohl/tg-dl", GH_WORKFLOW: "download.yml", DAILY_LIMIT: "100", STATE: new KV() };
 // Durable Object giả: storage trong bộ nhớ + chạy tuần tự từng yêu cầu (giống "input gate" của DO thật). Alarm bắn bằng tay.
 class MemStorage {
   m = new Map(); alarm = null;
@@ -346,7 +346,7 @@ d = dispatches()[0]; assert.equal(d.body.inputs.folder, ""); assert.equal(await 
 assert.ok(edits().some((e) => /Bỏ qua \/cd/.test(e.body.text)));
 // giới hạn ngày vẫn áp dụng
 await fresh(["c/555555/1", "album/16"]); await post(msg(111, `${L(1)} ${L(2)}`)); pid = pidOf(sent()[0]);
-await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "30");
+await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "100");
 clear(); await press(111, `p:${pid}:n`, 4242);
 assert.equal(dispatches().length, 0); assert.match(edits()[0].body.text, /Vượt giới hạn ngày/);
 // đang có job chạy: xếp hàng chờ (1 job một lúc)
@@ -389,7 +389,7 @@ for (const bad of [`${L(1)} ab0`, `${L(1)} ab100000`, `${L(1)} ab1 ab2`]) {
 await fresh(); await post(msg(111, "ab42")); assert.equal(sent().length, 0); await fireAlarms();
 assert.match(sent()[0].body.text, /Đã nhận ab42 nhưng không thấy ảnh\/video chuyển tiếp/);
 // abNN vẫn tôn trọng giới hạn ngày và hàng chờ (một job một lúc)
-await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "29");
+await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "99");
 await post(msg(111, `${L(1)} ${L(2)} ab3`)); assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày/);
 await fresh(); await post(msg(111, `${L(20)} ab3`)); clear(); await post(msg(111, `${L(21)} ab3`));
 assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 1);
@@ -631,16 +631,16 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   await pressD(btnOf(destMsgs()[0], ":n").callback_data);
   assert.equal(lastFiles().length, 2);
 
-  // 7) hạn mức ngày: đã dùng 29, 12 ảnh = 2 lượt -> từ chối; tối đa MAX_PER_MSG mục mỗi đợt
-  await fwdFresh(); await env.STATE.put(`count:${today_()}`, "29");
+  // 7) hạn mức ngày: đã dùng 99, 12 ảnh = 2 lượt -> từ chối; tối đa MAX_PER_MSG mục mỗi đợt
+  await fwdFresh(); await env.STATE.put(`count:${today_()}`, "99");
   await postPar(Array.from({ length: 12 }, (_, k) => fmsg(700 + k))); await fireAlarms();
   assert.equal(dispatches().length, 0);
-  assert.equal(await env.STATE.get(`count:${today_()}`), "29", "câu hỏi không tính lượt");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "99", "câu hỏi không tính lượt");
   assert.match(destMsgs()[0].body.text, /Lưu 12 ảnh\/video này vào đâu\?/);
   await pressD(btnOf(destMsgs()[0], ":n").callback_data);
   assert.equal(dispatches().length, 0);
   assert.match((edits()[0] || sent()[0]).body.text, /Vượt giới hạn ngày.*12 ảnh\/video chuyển tiếp = 2 lượt/);
-  assert.equal(await env.STATE.get(`count:${today_()}`), "29");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "99");
   await fwdFresh(); env.MAX_PER_MSG = "5";
   await postPar(Array.from({ length: 7 }, (_, k) => fmsg(720 + k))); await fireAlarms();
   assert.match(destMsgs()[0].body.text, /tối đa 5 ảnh\/video: bỏ 2 mục/);
@@ -902,5 +902,26 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
 }
 
+// --- giới hạn ngày 100 (trước là 30) ---
+{
+  const today = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+  const savedLimit = env.DAILY_LIMIT;
+  delete env.DAILY_LIMIT; // dùng mặc định trong code
+  await fresh(); clear(); await post(msg(111, "/help"));
+  assert.match(sent()[0].body.text, /tối đa 100 lượt\/ngày/);
+  clear(); await post(msg(111, "/status")); assert.match(sent()[0].body.text, /Hôm nay: \d+\/100 link/);
+  // đã dùng 99 -> còn nhận 1 link; đã dùng 100 -> chặn; 30 không còn bị chặn
+  await fresh(); await env.STATE.put(`count:${today()}`, "30");
+  clear(); await post(msg(111, L(700)));
+  assert.equal(dispatches().length, 1, "đã dùng 30 vẫn tải được (giới hạn mới 100)");
+  await fresh(); await env.STATE.put(`count:${today()}`, "100");
+  clear(); await post(msg(111, L(701)));
+  assert.equal(dispatches().length, 0); assert.match(sent().map((c) => c.body.text).join("\n"), /Vượt giới hạn ngày: đã dùng 100\/100/);
+  await fresh(); await env.STATE.put(`count:${today()}`, "99");
+  clear(); await post(msg(111, L(702)));
+  assert.equal(dispatches().length, 1); assert.equal(await env.STATE.get(`count:${today()}`), "100");
+  env.DAILY_LIMIT = savedLimit;
+  assert.equal(savedLimit, "100");
+}
 
 console.log("tests ok");

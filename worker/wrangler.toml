@@ -6,7 +6,7 @@ workers_dev = true
 [vars]
 GH_REPO = "HughBohl/tg-dl"
 GH_WORKFLOW = "download.yml"
-DAILY_LIMIT = "30"
+DAILY_LIMIT = "100"
 MAX_PER_MSG = "60"
 DRIVE_ROOT_NAME = "Tlg"
 
