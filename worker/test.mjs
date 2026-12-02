@@ -1,4 +1,4 @@
-import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { FwdBatch, DailyQuota, extractMedia, fwdSource, refKey, fileRef, fwdCost, chargeDay, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -98,6 +98,11 @@ env.FWD = {
     const x = doInst.get(id);
     return { fetch: (u, init) => (x.chain = x.chain.then(() => x.o.fetch(new Request(u, init)))) };
   },
+};
+const quotaInst = { o: new DailyQuota({ storage: new MemStorage() }, env), chain: Promise.resolve() };
+env.QUOTA = {
+  idFromName: (n) => n,
+  get: () => ({ fetch: (u, init) => (quotaInst.chain = quotaInst.chain.then(() => quotaInst.o.fetch(new Request(u, init)))) }),
 };
 const fireAlarms = async () => { for (const { o } of doInst.values()) if (o.state.storage.alarm) { o.state.storage.alarm = null; await o.alarm(); } };
 const doItems = (chat) => { const x = doInst.get(`chat:${chat}`); return x ? [...x.o.state.storage.m.keys()].filter((k) => k.startsWith("i:")).length : 0; };
@@ -400,7 +405,7 @@ for (const bad of [`${L(1)} ab0`, `${L(1)} ab100000`, `${L(1)} ab1 ab2`]) {
 await fresh(); await post(msg(111, "ab42")); assert.equal(sent().length, 0); await fireAlarms();
 assert.match(sent()[0].body.text, /Đã nhận ab42 nhưng không thấy ảnh\/video chuyển tiếp/);
 // abNN vẫn tôn trọng giới hạn ngày và hàng chờ (một job một lúc)
-await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "99");
+await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "100");
 await post(msg(111, `${L(1)} ${L(2)} ab3`)); assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày/);
 await fresh(); await post(msg(111, `${L(20)} ab3`)); clear(); await post(msg(111, `${L(21)} ab3`));
 assert.equal(dispatches().length, 0); assert.equal((await queueNow()).length, 1);
@@ -642,16 +647,16 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   await pressD(btnOf(destMsgs()[0], ":n").callback_data);
   assert.equal(lastFiles().length, 2);
 
-  // 7) hạn mức ngày: đã dùng 99, 12 ảnh = 2 lượt -> từ chối; tối đa MAX_PER_MSG mục mỗi đợt
-  await fwdFresh(); await env.STATE.put(`count:${today_()}`, "99");
+  // 7) hạn mức ngày: đã dùng 100, 12 ảnh = 2 lượt -> từ chối; câu hỏi chưa tính lượt; tối đa MAX_PER_MSG mục mỗi đợt
+  await fwdFresh(); await env.STATE.put(`count:${today_()}`, "100");
   await postPar(Array.from({ length: 12 }, (_, k) => fmsg(700 + k))); await fireAlarms();
   assert.equal(dispatches().length, 0);
-  assert.equal(await env.STATE.get(`count:${today_()}`), "99", "câu hỏi không tính lượt");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "100", "câu hỏi không tính lượt");
   assert.match(destMsgs()[0].body.text, /Lưu 12 ảnh\/video này vào đâu\?/);
   await pressD(btnOf(destMsgs()[0], ":n").callback_data);
   assert.equal(dispatches().length, 0);
   assert.match((edits()[0] || sent()[0]).body.text, /Vượt giới hạn ngày.*12 ảnh\/video chuyển tiếp = 2 lượt/);
-  assert.equal(await env.STATE.get(`count:${today_()}`), "99");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "100");
   await fwdFresh(); env.MAX_PER_MSG = "5";
   await postPar(Array.from({ length: 7 }, (_, k) => fmsg(720 + k))); await fireAlarms();
   assert.match(destMsgs()[0].body.text, /tối đa 5 ảnh\/video: bỏ 2 mục/);
@@ -939,8 +944,8 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   const savedLimit = env.DAILY_LIMIT;
   delete env.DAILY_LIMIT; // dùng mặc định trong code
   await fresh(); clear(); await post(msg(111, "/help"));
-  assert.match(sent()[0].body.text, /tối đa 100 lượt\/ngày/);
-  clear(); await post(msg(111, "/status")); assert.match(sent()[0].body.text, /Hôm nay: \d+\/100 link/);
+  assert.match(sent()[0].body.text, /mốc mềm 100 lượt/);
+  clear(); await post(msg(111, "/status")); assert.match(sent()[0].body.text, /Hôm nay: \d+\/100 lượt/);
   // đã dùng 99 -> còn nhận 1 link; đã dùng 100 -> chặn; 30 không còn bị chặn
   await fresh(); await env.STATE.put(`count:${today()}`, "30");
   clear(); await post(msg(111, L(700)));
@@ -990,6 +995,97 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   assert.equal(dispatches().length, 0);
   assert.equal((await queueNow()).length, 1);
   assert.ok(sent().some((c) => queueOf(c.body.text) && c.body.text.includes("📁 Lưu vào: Tlg/album/55") && /Đang chờ khởi động/.test(c.body.text)));
+}
+
+
+
+// --- hạn mức mềm 100: còn dưới 100 thì cho hết đợt, rồi khóa ---
+{
+  const today = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+  const ten = (base) => Array.from({ length: 10 }, (_, i) => L(base + i)).join(" ");
+  const count = async () => await env.STATE.get(`count:${today()}`);
+
+  // chargeDay thuần: 98+10 được → 108; 108 bị chặn; 99+1 được → 100; 100 bị chặn
+  await fresh(); await env.STATE.put(`count:${today()}`, "98");
+  let ch = await chargeDay(env, 10);
+  assert.equal(ch.ok, true); assert.equal(ch.after, 108); assert.equal(await count(), "108");
+  ch = await chargeDay(env, 1);
+  assert.equal(ch.ok, false); assert.equal(ch.used, 108); assert.equal(await count(), "108");
+  await fresh(); await env.STATE.put(`count:${today()}`, "99");
+  ch = await chargeDay(env, 1);
+  assert.equal(ch.ok, true); assert.equal(ch.after, 100);
+  ch = await chargeDay(env, 1);
+  assert.equal(ch.ok, false); assert.equal(ch.used, 100);
+
+  // 98 + 10 link trong 1 tin → được, thành 108, tin trạng thái nói mốc mềm
+  await fresh(); await env.STATE.put(`count:${today()}`, "98");
+  clear(); await post(msg(111, ten(8000)));
+  assert.equal(dispatches().length, 1, "98+10 được");
+  assert.equal(await count(), "108");
+  assert.match([...sent(), ...edits()].map((c) => c.body.text).join("\n"), /hôm nay 108\/100 lượt \(mốc mềm/);
+
+  // 99+1 được
+  await fresh(); await env.STATE.put(`count:${today()}`, "99");
+  clear(); await post(msg(111, L(8100)));
+  assert.equal(dispatches().length, 1, "99+1 được");
+  assert.equal(await count(), "100");
+
+  // 100 bị chặn
+  await fresh(); await env.STATE.put(`count:${today()}`, "100");
+  clear(); await post(msg(111, L(8101)));
+  assert.equal(dispatches().length, 0); assert.match(sent().map((c) => c.body.text).join("\n"), /Vượt giới hạn ngày: đã dùng 100\/100 lượt/);
+
+  // 108 bị chặn
+  await fresh(); await env.STATE.put(`count:${today()}`, "108");
+  clear(); await post(msg(111, ten(8200)));
+  assert.equal(dispatches().length, 0);
+  assert.match(sent().map((c) => c.body.text).join("\n"), /Vượt giới hạn ngày: đã dùng 108\/100 lượt/);
+  assert.equal(await count(), "108");
+
+  // /status sau khi vượt mốc: lượt (không phải "link") + đã khóa
+  clear(); await post(msg(111, "/status"));
+  assert.match(sent()[0].body.text, /Hôm nay: 108\/100 lượt/);
+  assert.match(sent()[0].body.text, /Đã khóa đến hết ngày/);
+  assert.match(sent()[0].body.text, /1 link = 1 lượt/);
+
+  // hai tin 10 link đến đồng thời khi đã dùng 98: chỉ 1 đợt được, còn 108 không phải 118
+  await fresh(); await env.STATE.put(`count:${today()}`, "98");
+  clear();
+  await Promise.all([post(msg(111, ten(8300))), post(msg(111, ten(8400)))]);
+  const accepted = dispatches().length + (await queueNow()).length;
+  assert.equal(accepted, 1, "hai đợt đồng thời: chỉ một đợt lọt");
+  assert.equal(await count(), "108");
+  assert.ok(sent().some((c) => /Vượt giới hạn ngày/.test(c.body.text)), "đợt sau bị chặn");
+
+  // hai đợt chuyển tiếp (2 chat, mỗi đợt 12 ảnh = 2 lượt) bấm cùng lúc khi đã dùng 98
+  await fresh();
+  for (const k of [...env.STATE.m.keys()]) if (k.startsWith("pending:") || k.startsWith("claimed:") || k.startsWith("fwdprompt:")) env.STATE.m.delete(k);
+  doInst.clear();
+  await env.STATE.put(`count:${today()}`, "98");
+  const photo = (i) => {
+    const FID = (n) => `AgACAgUAAxkBAAI${String(n).padStart(6, "0")}_fileid_xxxx`;
+    const FU = (n) => `AQAD${String(n).padStart(5, "0")}x`;
+    return [{ file_id: FID(i) + "s", file_unique_id: FU(i) + "s", file_size: 900, width: 90, height: 90 }, { file_id: FID(i), file_unique_id: FU(i), file_size: 50000, width: 1280, height: 960 }];
+  };
+  const fchat = (i, chat) => ({ message: { message_id: mid++, from: { id: chat }, chat: { id: chat, type: "private" }, date: 1, photo: photo(i),
+    forward_origin: { type: "user", sender_user: { id: 5 }, date: 1 }, caption: "" } });
+  await Promise.all(Array.from({ length: 12 }, (_, k) => post(fchat(9000 + k, 111))));
+  await Promise.all(Array.from({ length: 12 }, (_, k) => post(fchat(9100 + k, 222))));
+  await fireAlarms();
+  const asks = sent().filter((c) => /Lưu 12 ảnh\/video này vào đâu\?/.test(c.body.text));
+  assert.equal(asks.length, 2, "hai đợt hỏi nơi lưu, chưa tính lượt");
+  assert.equal(await count(), "98");
+  const pressChat = (data, messageId, chat) => post({ callback_query: { id: "cbq" + uid++, from: { id: chat }, data, message: { message_id: messageId, chat: { id: chat, type: "private" } } } });
+  const btn = (m, suf) => m.body.reply_markup.inline_keyboard.map((r) => r[0]).find((b) => b.callback_data.endsWith(suf));
+  clear();
+  await Promise.all([
+    pressChat(btn(asks[0], ":n").callback_data, asks[0].body && 4242, asks[0].body.chat_id),
+    pressChat(btn(asks[1], ":n").callback_data, 4242, asks[1].body.chat_id),
+  ]);
+  const got = dispatches().length + (await queueNow()).length;
+  assert.equal(got, 1, "hai đợt chuyển tiếp đồng thời: chỉ một đợt xếp hàng");
+  assert.equal(await count(), "100", "98+2 lượt (12 ảnh), đợt kia bị chặn");
+  assert.ok([...sent(), ...edits()].some((c) => /Vượt giới hạn ngày/.test(c.body.text)));
 }
 
 

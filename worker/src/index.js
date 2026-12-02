@@ -3,6 +3,7 @@
 // Secrets (đặt bằng dashboard/wrangler, KHÔNG để trong code): TG_BOT_TOKEN, OWNER_ID, GH_PAT
 // Vars: GH_REPO, GH_WORKFLOW, DAILY_LIMIT, MAX_PER_MSG, DRIVE_ROOT_NAME. KV binding: STATE
 // Durable Object binding: FWD (class FwdBatch) – gom các tin chuyển tiếp (ảnh/video) thành 1 lượt tải, không đua dữ liệu.
+// Durable Object binding: QUOTA (class DailyQuota) – cộng hạn mức ngày tuần tự (mốc mềm 100 lượt).
 
 const LINK_RE = /https?:\/\/(?:t|telegram)\.me\/(c\/\d{5,20}(?:\/\d{1,10})?|[A-Za-z][A-Za-z0-9_]{3,31}(?:\/\d{1,10})?)\/(\d{1,10})(?:-(\d{1,10}))?/g;
 const MAX_RANGE = 50;
@@ -40,7 +41,13 @@ Gửi link tin nhắn. Bot tự chia thư mục:
   Bấm Album có sẵn rồi nhập 47, ab47 hoặc album 47 (1–99999; chưa có thì tạo). Nhập sai thì hỏi lại. Hết hạn 15 phút, nút chỉ dùng 1 lần.
   Muốn bỏ qua câu hỏi: gửi abNN (vd ab42) ngay trước/sau khi chuyển tiếp hoặc ghi vào ô bình luận lúc chuyển tiếp.
   Từ kênh: tải bản gốc bằng tài khoản phụ. Từ nhóm (không có link gốc): tải qua bot, mỗi file tối đa 20 MB (ảnh luôn được; video lớn hơn → gửi link tin gốc).
-  Chú thích của tin gốc bị bỏ qua. 10 ảnh/video chuyển tiếp tính 1 lượt/ngày (tối đa ${DAILY_LIMIT_DEFAULT} lượt/ngày).
+  Chú thích của tin gốc bị bỏ qua.
+
+Hạn mức ngày (mốc mềm ${DAILY_LIMIT_DEFAULT} lượt, theo giờ UTC+7). /status hiện số LƯỢT, không phải số ảnh:
+• 1 link = 1 lượt (link album cũng chỉ 1 lượt, bot tự lấy cả album)
+• 10 ảnh/video chuyển tiếp = 1 lượt (làm tròn lên, vd 12 ảnh = 2 lượt)
+• Nếu lúc gửi một đợt (một tin có link, hoặc một đợt chuyển tiếp đã gom) số lượt còn dưới ${DAILY_LIMIT_DEFAULT} thì cho tải trọn đợt đó, dù có thể hơi vượt mốc; sau đó khóa đến hết ngày.
+• Đã đạt hoặc vượt ${DAILY_LIMIT_DEFAULT} thì không nhận đợt mới. Mỗi đợt tối đa ${MAX_RANGE} link theo khoảng, hoặc 60 ảnh/video chuyển tiếp.
 
 📌 Chọn album ngay trong tin: thêm abNN (NN từ 1 đến 99999) cạnh link, vd:
   https://t.me/c/123456/15 ab42   → tải TẤT CẢ link trong tin vào Tlg/album/42 (chưa có thì tạo)
@@ -335,7 +342,55 @@ function refKey(ref) {
   if (ref.startsWith("tgf:")) { const u = ref.slice(4); return FUID_RE.test(u) ? `f/${u}` : ""; }
   return linkKey(ref);
 }
+
 const fwdCost = (n) => (n > 0 ? Math.ceil(n / FWD_PER_UNIT) : 0);
+
+// Hạn mức ngày (mốc mềm): nếu số lượt đã dùng còn dưới cap thì cho trọn đợt (có thể vượt cap), rồi khóa.
+// Cộng dồn qua Durable Object QUOTA để các đợt đến đồng thời không lọt cả hai.
+async function chargeDayKv(env, cost, cap, day) {
+  const dk = `count:${day}`;
+  const used = parseInt((await env.STATE.get(dk)) || "0", 10);
+  if (used >= cap) return { ok: false, used, cap };
+  const after = used + cost;
+  await env.STATE.put(dk, String(after), { expirationTtl: 3 * 86400 });
+  return { ok: true, used, after, cap };
+}
+let _chargeQ = Promise.resolve();
+async function chargeDay(env, cost) {
+  const cap = limit(env);
+  const day = today();
+  cost = Number(cost) || 0;
+  if (cost <= 0) {
+    const used = parseInt((await env.STATE.get(`count:${day}`)) || "0", 10);
+    return { ok: true, used, after: used, cap };
+  }
+  if (env.QUOTA && env.QUOTA.idFromName) {
+    try {
+      const stub = env.QUOTA.get(env.QUOTA.idFromName("daily"));
+      const r = await stub.fetch(new Request("https://quota/charge", { method: "POST", body: JSON.stringify({ cost, cap, day }) }));
+      const j = await r.json();
+      if (j && typeof j.ok === "boolean") return j;
+    } catch (e) { console.error("chargeDay", e && e.message); }
+  }
+  const run = () => chargeDayKv(env, cost, cap, day);
+  let done;
+  _chargeQ = _chargeQ.then(run, run).then((v) => { done = { ok: true, v }; return v; }, (e) => { done = { ok: false, e }; throw e; });
+  await _chargeQ;
+  if (!done.ok) throw done.e;
+  return done.v;
+}
+export class DailyQuota {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch(req) {
+    let body = {};
+    try { body = await req.json(); } catch { body = {}; }
+    const cost = Number(body.cost) || 0;
+    const cap = Number.isFinite(Number(body.cap)) ? Number(body.cap) : limit(this.env);
+    const day = String(body.day || today());
+    return Response.json(await chargeDayKv(this.env, cost, cap, day));
+  }
+}
+
 const isForwarded = (m) => !!(m && (m.forward_origin || m.forward_from || m.forward_from_chat || m.forward_sender_name || m.forward_date));
 
 const EXT_BY_MIME = {
@@ -1135,12 +1190,13 @@ async function enqueue(env, { chatId, links, files = [], account, group, folder,
   const act = await getJSON(env, "active", null);
   if (q.some((j) => j.job_id === id) || (act && act.job_id === id)) return { ok: false, text: "Yêu cầu này đã được xếp hàng rồi." };
   const cost = links.length + fwdCost(files.length);
-  const dk = `count:${today()}`;
-  const used = parseInt((await env.STATE.get(dk)) || "0", 10);
-  if (used + cost > limit(env)) {
-    return { ok: false, text: `🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${cost}${files.length ? ` (${files.length} ảnh/video chuyển tiếp = ${fwdCost(files.length)} lượt)` : ""}. Thử lại ngày mai (tính theo giờ UTC+7).` };
+  const charged = await chargeDay(env, cost);
+  if (!charged.ok) {
+    return { ok: false, text: `🚫 Vượt giới hạn ngày: đã dùng ${charged.used}/${charged.cap} lượt, không nhận đợt mới (mốc mềm: chỉ cho hết đợt khi lúc gửi còn dưới ${charged.cap}).${files.length ? ` Đợt này ${files.length} ảnh/video chuyển tiếp = ${fwdCost(files.length)} lượt.` : cost > 1 ? ` Đợt này ${cost} lượt.` : ""} Thử lại ngày mai (tính theo giờ UTC+7).` };
   }
-  await env.STATE.put(dk, String(used + cost), { expirationTtl: 3 * 86400 });
+  if (charged.after > charged.cap) {
+    note = (note ? note + "\n" : "") + `ℹ️ Đợt này ${cost} lượt, hôm nay ${charged.after}/${charged.cap} lượt (mốc mềm: cho hết đợt đang gửi, rồi khóa đến hết ngày).`;
+  }
 
   // folder !== undefined: nơi lưu do người dùng chọn rõ (abNN / nút) -> thắng /cd; "" = tự chia (album mới / đơn lẻ).
   let dest = (await env.STATE.get("dest")) || "";
@@ -1321,7 +1377,8 @@ async function status(env, chatId) {
   }
   return say(env, [
     await modeText(env),
-    `📊 Hôm nay: ${used}/${limit(env)} link`,
+    `📊 Hôm nay: ${used}/${limit(env)} lượt (1 link = 1 lượt, 10 ảnh/video chuyển tiếp = 1 lượt)`,
+    used >= limit(env) ? `🔒 Đã khóa đến hết ngày (UTC+7). Mốc mềm: đợt gửi khi còn dưới ${limit(env)} lượt được phép hơi vượt.` : `Mốc mềm ${limit(env)} lượt: còn dưới mốc thì cho hết đợt đang gửi, sau đó mới khóa.`,
     `⏳ Hàng chờ: ${q.length} job${q.length ? " (" + q.map((j) => `${j.job_id}:${jobSize(j)}`).join(", ") + ")" : ""}`,
     `🏃 Đang chạy:\n${runs}`,
     miss.length ? `⚠️ Thiếu secret: ${miss.join(", ")}` : "",
@@ -1350,4 +1407,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, chargeDay, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL };

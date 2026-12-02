@@ -37,7 +37,7 @@ Gốc trên Drive: `MyDrive/Tlg` (biến repo `DRIVE_ROOT`, mặc định `Tlg`)
 - Session ghi ra file chmod 600 của `tdlrun`, xóa bằng `shred` ở bước `always()`. File tải về cũng bị shred sau khi upload.
 - Mọi action ghim theo SHA; `permissions: {}` mặc định, job chỉ có `contents: read`; không persist credentials.
 - Đầu vào kiểm tra 2 lớp (Worker + `scripts/prepare.sh`): chỉ link `t.me`, khoảng ≤ 50, ≤ 60 link/lượt, chặn `..`, `:`, `\`, ký tự điều khiển.
-- Worker: kiểm tra secret-token webhook (sinh từ HMAC của bot token), chỉ các ID trong `OWNER_ID` (danh sách cách nhau bởi dấu phẩy) trong chat riêng, người khác bị im lặng; trả lời đúng cuộc chat đã gửi lệnh; chống trùng update; nhớ link đã tải ở đâu (xem mục *Link đã tải*); link đang xếp hàng/đang tải không nhận lại; giới hạn 100 lượt/ngày; hàng chờ + khóa tuần tự (chỉ 1 job tải tại một thời điểm, cron mỗi phút đẩy job kế tiếp).
+- Worker: kiểm tra secret-token webhook (sinh từ HMAC của bot token), chỉ các ID trong `OWNER_ID` (danh sách cách nhau bởi dấu phẩy) trong chat riêng, người khác bị im lặng; trả lời đúng cuộc chat đã gửi lệnh; chống trùng update; nhớ link đã tải ở đâu (xem mục *Link đã tải*); link đang xếp hàng/đang tải không nhận lại; giới hạn mềm 100 lượt/ngày (còn dưới 100 thì cho hết đợt đang gửi, sau đó khóa); hàng chờ + khóa tuần tự (chỉ 1 job tải tại một thời điểm, cron mỗi phút đẩy job kế tiếp).
 - Timeout: job 180 phút, mỗi link 45 phút, upload có retry/timeout. Lỗi/hủy đều báo về Telegram.
 
 ## Lệnh bot
@@ -131,4 +131,4 @@ E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra wor
 - Mọi tin gửi ra Telegram đều được che token (redact). Token Google trong RCLONE_CONF được `::add-mask::` trong log.
 - rclone chỉ được gọi qua `rclone_safe` (chặn delete/purge/move/sync/…; `--max-delete 0`), upload dùng `--immutable` nên không ghi đè file đã có.
 - Tên file tải về được làm sạch (ký tự điều khiển, ký tự đảo chiều RTL, symlink, tên quá dài). Job có secret chỉ chạy trên nhánh main.
-- Giới hạn: 100 lượt/ngày, 40 lệnh /ls,/mkdir mỗi ngày.
+- Giới hạn: 100 lượt/ngày (mốc mềm: nếu lúc gửi đợt còn dưới 100 thì cho trọn đợt, có thể hơi vượt, rồi khóa đến hết ngày). 1 link = 1 lượt; 10 ảnh/video chuyển tiếp = 1 lượt (làm tròn lên). 40 lệnh /ls,/mkdir mỗi ngày.

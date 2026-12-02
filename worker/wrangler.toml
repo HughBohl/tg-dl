@@ -19,9 +19,17 @@ id = "70f23256438e449895b0e9d708c13dfe"
 name = "FWD"
 class_name = "FwdBatch"
 
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "DailyQuota"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["FwdBatch"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DailyQuota"]
 
 [triggers]
 crons = ["* * * * *"]
