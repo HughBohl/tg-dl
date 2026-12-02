@@ -41,7 +41,7 @@ Gốc trên Drive: `MyDrive/Tlg` (biến repo `DRIVE_ROOT`, mặc định `Tlg`)
 - Timeout: job 180 phút, mỗi link 45 phút, upload có retry/timeout. Lỗi/hủy đều báo về Telegram.
 
 ## Lệnh bot
-Gửi link (hoặc nhiều link trong 1 tin, hoặc khoảng `/1521-1530`) · `/main <link>` · `/sub <link>` · `/force <link>` (tải luôn, không hỏi) · `/cd <path>` (một lần) · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` (tính từ `Tlg`) · `/status` · `/cancel` · `/help`
+Gửi link (hoặc nhiều link trong 1 tin, hoặc khoảng `/1521-1530`) · `/search <link>` (xem đã lưu ở album nào, không tải) · `/main <link>` · `/sub <link>` · `/force <link>` (tải luôn, không hỏi) · `/one <link>` (chỉ đúng 1 tin) · `/cd <path>` (một lần) · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` (tính từ `Tlg`) · `/status` · `/cancel` · `/help`
 
 ## Việc còn lại (theo thứ tự)
 
@@ -113,7 +113,7 @@ E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra wor
 - Tách nguồn: mỗi kênh 1 lượt riêng; mọi tin từ nhóm (không phân biệt được nhóm nào) là 1 nguồn; ảnh gửi thẳng là 1 nguồn. Tối đa `MAX_PER_MSG` (60) mục/đợt, phần dư báo bỏ. Tin không phải ảnh/video (chữ, PDF, sticker…) bị bỏ qua có ghi chú.
 - Hạn mức: **10 ảnh/video chuyển tiếp = 1 lượt** (làm tròn lên; tương đương 1 link album). 12 ảnh = 2 lượt.
 - Tên file: `fwd_<thứ tự>_<file_unique_id>.<đuôi>` (ASCII, Worker và `prepare.sh` đều kiểm tra). Workflow nhận thêm 2 input: `files` (JSON `[{f,u,s,n,l}]`) và `expand`.
-- Không đổi webhook: tin chuyển tiếp là update `message`, đã nằm trong `allowed_updates`. Lệnh `/one` chưa có trong menu lệnh của bot (đổi menu = gọi `/setup`/`setMyCommands`, cần duyệt) nhưng gõ tay vẫn dùng được.
+- Không đổi webhook: tin chuyển tiếp là update `message`, đã nằm trong `allowed_updates`. Menu lệnh cạnh ô nhập (setMyCommands, không phải hàng nút cố định) gồm search, one, status, ls, mkdir, cd, auto, folder, main, sub, force, cancel, help; chỉ gắn cho chat của chủ bot. `/setup` công khai không đặt lại menu nếu webhook đã đúng, để không đụng webhook.
 
 ## Link đã tải
 - Sau khi upload xong, workflow gọi `POST /job-report` của Worker (ký HMAC-SHA256 bằng `TG_BOT_TOKEN`, cùng cách với `/job-state`, không cần secret mới; mỗi job chỉ nhận 1 lần). Worker ghi vào KV `done:<c/id/msg | u/tên/msg>` = thư mục, loại, ngày — không hết hạn. Với link `t.me/c/...`, các tin cùng album (suy từ tên file tdl) cũng được ghi.

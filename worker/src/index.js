@@ -57,6 +57,7 @@ Chọn thư mục thủ công:
 /mkdir <tên>    – tạo thư mục (tính từ gốc, vd: /mkdir album/50)
 /ls [đường dẫn] – liệt kê thư mục con (mặc định: gốc)
 
+/search <link…> – xem link đã lưu ở album/thư mục nào, lúc nào, job nào (chỉ đọc, không tải, không tính lượt)
 /status – trạng thái, hàng chờ, số lượt hôm nay
 /cancel – hủy việc đang chạy và xóa hàng chờ
 /help   – trợ giúp
@@ -79,6 +80,8 @@ export default {
   },
   async scheduled(_ev, env, ctx) {
     ctx.waitUntil(pump(env).catch((e) => console.error("pump", errMsg(env, e))));
+    // Một lần sau khi deploy: đặt menu lệnh cạnh ô nhập (không đụng webhook, không dùng hàng nút cố định).
+    ctx.waitUntil(ensureMenu(env).catch((e) => console.error("menu", errMsg(env, e))));
   },
 };
 
@@ -283,6 +286,29 @@ const fmtDate = (ms) => {
   const d = new Date(ms + 7 * 3600_000).toISOString();
   return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
 };
+// Giờ đầy đủ theo UTC+7 (cho /search): 29/11/2026 10:00
+const fmtDateTime = (ms) => {
+  if (!ms) return "";
+  const d = new Date(ms + 7 * 3600_000).toISOString();
+  return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)} ${d.slice(11, 16)}`;
+};
+const SEARCH_MAX = 30; // /search chỉ đọc, giới hạn thấp hơn tải để tin trả lời không bị cắt (giới hạn 4000 ký tự)
+// Menu lệnh cạnh ô nhập (setMyCommands). Không dùng hàng nút cố định (reply keyboard).
+const BOT_COMMANDS = [
+  ["search", "Tìm album đã lưu của link"],
+  ["one", "Chỉ tải đúng 1 tin, không cả album"],
+  ["status", "Trạng thái, hàng chờ, lượt hôm nay"],
+  ["ls", "Liệt kê thư mục Drive"],
+  ["mkdir", "Tạo thư mục"],
+  ["cd", "Chọn thư mục cho lần tải kế tiếp"],
+  ["auto", "Quay lại chia thư mục tự động"],
+  ["folder", "Xem chế độ thư mục hiện tại"],
+  ["main", "Tải bằng tài khoản chính"],
+  ["sub", "Tải bằng tài khoản phụ"],
+  ["force", "Tải luôn, không hỏi trùng"],
+  ["cancel", "Hủy việc đang chạy và hàng chờ"],
+  ["help", "Trợ giúp"],
+].map(([command, description]) => ({ command, description }));
 const shortLink = (l) => String(l).startsWith("tgf:") ? `ảnh/video chuyển tiếp …${String(l).slice(-6)}` : String(l).replace(/^https?:\/\//, "");
 
 // ---------------- chuyển tiếp (forward) ----------------
@@ -433,11 +459,7 @@ async function setup(req, env) {
     max_connections: 5,
   });
   const j1 = await r1.json().catch(() => ({}));
-  const commands = [
-    ["folder", "Xem chế độ thư mục"], ["cd", "Chọn thư mục cho lần tải kế tiếp"], ["auto", "Quay lại tự động chia thư mục"],
-    ["mkdir", "Tạo thư mục"], ["ls", "Liệt kê thư mục"], ["main", "Tải bằng tài khoản chính"],
-    ["status", "Trạng thái"], ["cancel", "Hủy việc đang chạy"], ["help", "Trợ giúp"],
-  ].map(([command, description]) => ({ command, description }));
+  const commands = BOT_COMMANDS;
   for (const id of owners) {
     await tg(env, "setMyCommands", { commands, scope: { type: "chat", chat_id: Number(id) } });
   }
@@ -844,6 +866,7 @@ async function handle(env, msg, chatId) {
       if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
       return driveOp(env, "ls", p, chatId);
     }
+    case "search": return searchLinks(env, chatId, arg);
     case "status": return status(env, chatId);
     case "cancel": return cancelAll(env, chatId);
     case "main": case "sub": case "force": case "one": case "": break;
@@ -1048,6 +1071,76 @@ async function pump(env) {
   await putJSON(env, "queue", q);
 }
 
+// Đặt danh sách lệnh (nút Menu mặc định của Telegram). Phạm vi từng chat chủ bot — bot chỉ phục vụ OWNER_ID,
+// không hiện menu cho người lạ. Idempotent nhờ KV menu:v1. Không gọi setWebhook / setChatMenuButton trừ khi
+// nút menu đang là kiểu lạ (web_app…); kiểu default/commands giữ nguyên vì điện thoại đã hiện danh sách lệnh.
+async function ensureMenu(env) {
+  if (await env.STATE.get("menu:v1")) return;
+  if (!env.TG_BOT_TOKEN) return;
+  let owners;
+  try { owners = ownerIds(env); } catch { return; }
+  if (!owners.length) return;
+  if (await env.STATE.get("menu:lock")) return;
+  await env.STATE.put("menu:lock", "1", { expirationTtl: 60 });
+  for (const id of owners) {
+    const r = await tg(env, "setMyCommands", { commands: BOT_COMMANDS, scope: { type: "chat", chat_id: Number(id) } });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw new Error(`setMyCommands lỗi: ${j.description || r.status}`);
+  }
+  const audit = [];
+  for (const id of owners) {
+    const r = await tg(env, "getMyCommands", { scope: { type: "chat", chat_id: Number(id) } });
+    const j = await r.json().catch(() => ({}));
+    const cmds = Array.isArray(j.result) ? j.result.map((c) => (c && c.command) ? String(c.command) : "").filter(Boolean) : [];
+    audit.push({ n: cmds.length, cmds });
+  }
+  const want = BOT_COMMANDS.map((c) => c.command).join(",");
+  if (!audit.length || audit.some((a) => a.cmds.join(",") !== want)) throw new Error("getMyCommands chưa khớp danh sách lệnh, sẽ thử lại sau");
+  // Nút menu: chỉ đổi khi đang là kiểu khác (vd. web_app). default hoặc commands thì để nguyên.
+  let button = "kept";
+  try {
+    for (const id of owners) {
+      const r = await tg(env, "getChatMenuButton", { chat_id: Number(id) });
+      const j = await r.json().catch(() => ({}));
+      const typ = j && j.result && typeof j.result.type === "string" ? j.result.type : "default";
+      if (typ !== "default" && typ !== "commands") {
+        await tg(env, "setChatMenuButton", { chat_id: Number(id), menu_button: { type: "commands" } });
+        button = typ + "->commands";
+      }
+    }
+  } catch (e) { button = "check-error"; console.error("menu button", errMsg(env, e)); }
+  await putJSON(env, "menu:audit", { at: Date.now(), ok: true, button, chats: audit.length, commands: (audit[0] && audit[0].cmds) || BOT_COMMANDS.map((c) => c.command) });
+  await env.STATE.put("menu:v1", "1");
+}
+
+// /search: chỉ đọc KV (doneKey) + hàng chờ/đang chạy. Không gọi GitHub, không tính lượt ngày, không đụng /ls /mkdir.
+async function searchLinks(env, chatId, text) {
+  let plan;
+  try { plan = planLinks(text); } catch (e) { return say(env, `❌ ${e.message}`, chatId); }
+  const links = plan.links;
+  if (!links.length) {
+    return say(env, "Dùng: /search <link…>\nVí dụ: /search https://t.me/c/123456/15\nNhiều link hoặc khoảng …/1521-1530 cũng được (tối đa 30). Không tải gì, không tính vào hạn mức ngày.", chatId);
+  }
+  if (links.length > SEARCH_MAX) return say(env, `❌ Quá nhiều link (${links.length}), /search tối đa ${SEARCH_MAX} mỗi lần.`, chatId);
+  const busy = await inflightMap(env);
+  const lines = [`🔎 ${links.length} link (giờ UTC+7):`];
+  for (const l of links) {
+    const key = linkKey(l);
+    const rec = key ? await getJSON(env, doneKey(key), null) : null;
+    const job = key ? busy.get(key) : "";
+    let line = `• ${shortLink(l)} → `;
+    if (rec) {
+      const when = rec.d ? fmtDateTime(rec.d) : "";
+      const jid = rec.j && JOB_RE.test(String(rec.j)) ? String(rec.j) : "";
+      line += `đã lưu tại ${rec.f ? prettyFolder(rec.f) : "(không rõ thư mục)"}` +
+        (when ? ` · ${when}` : "") + (jid ? ` · job ${jid}` : "");
+    } else line += "chưa thấy trong sổ tải";
+    if (job) line += `${rec ? " ·" : " —"} đang trong hàng chờ/đang tải (job ${job})`;
+    lines.push(line);
+  }
+  return say(env, lines.join("\n"), chatId);
+}
+
 async function status(env, chatId) {
   const q = await getJSON(env, "queue", []);
   const used = parseInt((await env.STATE.get(`count:${today()}`)) || "0", 10);
@@ -1090,4 +1183,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS };

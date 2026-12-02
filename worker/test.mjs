@@ -1,4 +1,4 @@
-import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -56,6 +56,8 @@ globalThis.fetch = async (url, init = {}) => {
   calls.push({ u, method: init.method || "GET", body });
   if (u.includes("api.telegram.org")) {
     if (u.endsWith("/sendMessage")) return new Response(JSON.stringify({ ok: true, result: { message_id: 4242 } }));
+    if (u.endsWith("/getMyCommands")) return new Response(JSON.stringify({ ok: true, result: BOT_COMMANDS }));
+    if (u.endsWith("/getChatMenuButton")) return new Response(JSON.stringify({ ok: true, result: { type: "default" } }));
     return new Response(JSON.stringify({ ok: true, result: true }));
   }
   if (u.includes("/dispatches")) return new Response(null, { status: 204 });
@@ -434,12 +436,17 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   assert.equal(r.status, 200); assert.match(await r.text(), /đặt sẵn/);
   assert.equal(await env.STATE.get("setup-lock"), null);
   assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setMyCommands")), "/setup khi webhook ổn không đụng menu");
   // webhook đang lỗi 403 (vd. đổi token) -> đặt lại
   globalThis.fetch = async (url, init) => String(url).endsWith("/getWebhookInfo")
     ? new Response(JSON.stringify({ ok: true, result: { url: "https://w.example/webhook", allowed_updates: ["message", "callback_query"], last_error_message: "Wrong response from the webhook: 403 Forbidden" } }))
     : realFetch(url, init);
   clear(); await worker.fetch(new Request("https://w.example/setup"), env, ctx);
   assert.ok(calls.some((c) => c.u.endsWith("/setWebhook")));
+  const setCmds = calls.filter((c) => c.u.endsWith("/setMyCommands"));
+  assert.ok(setCmds.length >= 1);
+  assert.deepEqual(setCmds[0].body.commands.map((c) => c.command), BOT_COMMANDS.map((c) => c.command));
+  assert.equal(setCmds[0].body.scope.type, "chat");
   globalThis.fetch = realFetch;
 }
 
@@ -623,5 +630,122 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   // hạn mức: 1 link album vẫn chỉ 1 lượt
   assert.equal(await env.STATE.get(`count:${today_()}`), "1");
 }
+
+// ================= /search (chỉ đọc, không tải) + menu lệnh =================
+{
+  assert.equal(fmtDateTime(Date.UTC(2026, 10, 29, 3, 4)), "29/11/2026 10:04");
+  assert.equal(fmtDateTime(0), "");
+  assert.equal(SEARCH_MAX, 30);
+  assert.deepEqual(BOT_COMMANDS.map((c) => c.command), ["search","one","status","ls","mkdir","cd","auto","folder","main","sub","force","cancel","help"]);
+  const today_ = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+  const countKey = `count:${today_()}`;
+  const drvKey = `drvops:${today_()}`;
+
+  await fresh();
+  await env.STATE.put("done:c/555555/15", JSON.stringify({ f: "album/42", k: "album", d: Date.UTC(2026, 10, 29, 3, 4), j: "jabc12" }));
+  await env.STATE.put("done:c/555555/16", JSON.stringify({ f: "đơn lẻ", k: "single", d: Date.UTC(2026, 10, 28, 17, 30), j: "jxyz99" }));
+  await env.STATE.put("done:c/555555/17", JSON.stringify({ f: "", k: "album", d: Date.UTC(2026, 10, 27, 2), j: "jold17" }));
+  const used0 = await env.STATE.get(countKey);
+  const drv0 = await env.STATE.get(drvKey);
+  clear();
+  await post(msg(111, "/search https://t.me/c/555555/15 https://t.me/c/555555/99\nhttps://telegram.me/c/555555/16,https://t.me/c/555555/17"));
+  assert.equal(dispatches().length, 0, "/search không gọi GitHub Actions");
+  assert.equal(await env.STATE.get(countKey), used0, "không tính hạn mức ngày");
+  assert.equal(await env.STATE.get(drvKey), drv0, "không tính /ls /mkdir");
+  let t = sent()[0].body.text;
+  assert.match(t, /🔎 4 link \(giờ UTC\+7\)/);
+  assert.match(t, /t\.me\/c\/555555\/15 → đã lưu tại album 42 · 29\/11\/2026 10:04 · job jabc12/);
+  assert.match(t, /t\.me\/c\/555555\/16 → đã lưu tại đơn lẻ · 29\/11\/2026 00:30 · job jxyz99/);
+  assert.match(t, /t\.me\/c\/555555\/17 → đã lưu tại \(không rõ thư mục\) · 27\/11\/2026 09:00 · job jold17/);
+  assert.match(t, /t\.me\/c\/555555\/99 → chưa thấy trong sổ tải/);
+  assert.ok(!sent()[0].body.reply_markup);
+
+  // chuẩn hóa: link chủ đề, username hoa/thường, số có 0 đứng đầu; trả lời đúng chat owner thứ 2
+  await env.STATE.put("done:c/1492447836/251021", JSON.stringify({ f: "album/7", k: "album", d: Date.UTC(2026, 11, 1, 5, 15), j: "jtopic" }));
+  await env.STATE.put("done:u/somechan/12", JSON.stringify({ f: "album/8", k: "album", d: Date.UTC(2026, 11, 1, 6), j: "juser" }));
+  clear(); await post(msg(222, "/search https://t.me/c/1492447836/251015/251021 https://t.me/SomeChan/0012"));
+  assert.equal(sent()[0].body.chat_id, "222");
+  assert.match(sent()[0].body.text, /t\.me\/c\/1492447836\/251015\/251021 → đã lưu tại album 7 · 01\/12\/2026 12:15 · job jtopic/);
+  assert.match(sent()[0].body.text, /t\.me\/SomeChan\/12 → đã lưu tại album 8 · 01\/12\/2026 13:00 · job juser/);
+  assert.equal(dispatches().length, 0);
+
+  // khoảng link; đang xếp hàng / đang tải (kể cả link đã có trong sổ)
+  await fresh();
+  await env.STATE.put("done:c/555555/20", JSON.stringify({ f: "album/9", k: "album", d: Date.UTC(2026, 10, 29, 3), j: "jold20" }));
+  await env.STATE.put("queue", JSON.stringify([{ job_id: "jqueue1", links: ["https://t.me/c/555555/21"], account: "auto", chat_id: "111" }]));
+  await env.STATE.put("active", JSON.stringify({ job_id: "jrun1", at: Date.now(), links: ["https://t.me/c/555555/20"], chat_id: "111" }));
+  clear(); await post(msg(111, "/search https://t.me/c/555555/20-22"));
+  t = sent()[0].body.text;
+  assert.match(t, /🔎 3 link/);
+  assert.match(t, /t\.me\/c\/555555\/20 → đã lưu tại album 9 · 29\/11\/2026 10:00 · job jold20 · đang trong hàng chờ\/đang tải \(job jrun1\)/);
+  assert.match(t, /t\.me\/c\/555555\/21 → chưa thấy trong sổ tải — đang trong hàng chờ\/đang tải \(job jqueue1\)/);
+  assert.match(t, /t\.me\/c\/555555\/22 → chưa thấy trong sổ tải/);
+  assert.equal(dispatches().length, 0);
+
+  // không có link / sai cú pháp / quá 30 / khoảng quá lớn
+  await fresh(); clear(); await post(msg(111, "/search"));
+  assert.match(sent()[0].body.text, /^Dùng: \/search /);
+  clear(); await post(msg(111, "/search không có link nào"));
+  assert.match(sent()[0].body.text, /^Dùng: \/search /);
+  clear(); await post(msg(111, "/search https://t.me/c/555555/10-9"));
+  assert.match(sent()[0].body.text, /khoảng ngược/);
+  clear(); await post(msg(111, "/search https://t.me/c/555555/1-50"));
+  assert.match(sent()[0].body.text, /\/search tối đa 30/);
+  assert.equal(dispatches().length, 0);
+  assert.equal(await env.STATE.get(countKey), "0");
+
+  // người lạ im lặng; token trong thư mục bị che
+  clear(); await post(msg(999, "/search https://t.me/c/555555/15"));
+  assert.equal(calls.length, 0);
+  await fresh();
+  await env.STATE.put("done:c/555555/30", JSON.stringify({ f: "album/github_pat_11ABCDEFG0123456789_abcdefghijkl", k: "custom", d: Date.UTC(2026, 10, 29, 3), j: "jtok" }));
+  clear(); await post(msg(111, "/search https://t.me/c/555555/30"));
+  assert.ok(!sent()[0].body.text.includes("11ABCDEFG"));
+  assert.match(sent()[0].body.text, /\*\*\*/);
+
+  // /help nêu /search và /one
+  clear(); await post(msg(111, "/help"));
+  assert.match(sent()[0].body.text, /\/search <link/);
+  assert.match(sent()[0].body.text, /\/one <link/);
+
+  // cron đặt menu một lần, phạm vi chat chủ bot, không đụng webhook / hàng nút
+  await env.STATE.delete("menu:v1"); await env.STATE.delete("menu:lock"); await env.STATE.delete("menu:audit");
+  clear();
+  await worker.scheduled({}, env, ctx);
+  await Promise.all(pending.splice(0));
+  const setC = calls.filter((c) => c.u.endsWith("/setMyCommands"));
+  assert.equal(setC.length, 2, "một lần cho mỗi chủ bot");
+  assert.deepEqual(setC.map((c) => c.body.scope.chat_id).sort(), [111, 222]);
+  assert.deepEqual(setC[0].body.commands.map((c) => c.command), BOT_COMMANDS.map((c) => c.command));
+  assert.ok(calls.some((c) => c.u.endsWith("/getMyCommands")));
+  assert.ok(calls.some((c) => c.u.endsWith("/getChatMenuButton")));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setChatMenuButton")), "nút mặc định thì không đổi");
+  assert.equal(await env.STATE.get("menu:v1"), "1");
+  const audit = JSON.parse(await env.STATE.get("menu:audit"));
+  assert.equal(audit.ok, true);
+  assert.deepEqual(audit.commands, BOT_COMMANDS.map((c) => c.command));
+  // lần cron sau: không gọi lại
+  clear();
+  await worker.scheduled({}, env, ctx);
+  await Promise.all(pending.splice(0));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setMyCommands")));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
+
+  // nếu nút menu đang là web_app -> đặt lại type commands, vẫn không đụng webhook
+  await env.STATE.delete("menu:v1"); await env.STATE.delete("menu:lock");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/getChatMenuButton")) return new Response(JSON.stringify({ ok: true, result: { type: "web_app", text: "App", web_app: { url: "https://example.com" } } }));
+    return realFetch(url, init);
+  };
+  clear();
+  await worker.scheduled({}, env, ctx);
+  await Promise.all(pending.splice(0));
+  globalThis.fetch = realFetch;
+  assert.ok(calls.some((c) => c.u.endsWith("/setChatMenuButton") && c.body.menu_button.type === "commands"));
+  assert.ok(!calls.some((c) => c.u.endsWith("/setWebhook")));
+}
+
 
 console.log("tests ok");
