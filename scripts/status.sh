@@ -8,6 +8,8 @@ _ST_DIR="${RUNNER_TEMP:-/tmp}/tgdl"
 mkdir -p "$_ST_DIR"; chmod 700 "$_ST_DIR" 2>/dev/null || true
 export LC_ALL=C.UTF-8 LANG=C.UTF-8
 ST_MIN_INTERVAL="${ST_MIN_INTERVAL:-4}"
+_ST_API="https://api.telegram.org"
+if [[ "${TG_API_TEST:-}" =~ ^http://127\.0\.0\.1:[0-9]{2,5}$ ]]; then _ST_API="$TG_API_TEST"; fi  # chỉ cho e2e cục bộ
 
 _st_chat() {
   local c="${CHAT_ID:-}" first
@@ -25,7 +27,7 @@ _st_call() {
   local f; f="$(mktemp "$_ST_DIR/req.XXXXXX")"
   redact "$2" > "$f"   # không bao giờ để lộ token trong tin gửi đi
   curl -sS --max-time 15 -H 'content-type: application/json' --data-binary "@$f" \
-    --config - <<<"url = \"https://api.telegram.org/bot${TG_BOT_TOKEN}/$1\"" 2>/dev/null || true
+    --config - <<<"url = \"${_ST_API}/bot${TG_BOT_TOKEN}/$1\"" 2>/dev/null || true
   rm -f "$f"
 }
 
@@ -45,7 +47,9 @@ st_init() {
   local chat; chat="$(_st_chat)" || return 0
   if [[ -n "${MSG_ID:-}" ]]; then printf '%s' "$MSG_ID" > "$_ST_DIR/st_msg"; return 0; fi
   local body r id
-  body="$(jq -nc --arg c "$chat" --arg t "⏳ Job ${JOB_ID}: đang khởi động…" --argjson k "$(_st_kb)" \
+  local t="⏳ Job ${JOB_ID}: đang khởi động…"
+  [[ -n "${SAVE_LINE:-}" ]] && t+=$'\n'"$SAVE_LINE"
+  body="$(jq -nc --arg c "$chat" --arg t "$t" --argjson k "$(_st_kb)" \
     '{chat_id:$c,text:$t,reply_markup:$k,disable_web_page_preview:true}')"
   r="$(_st_call sendMessage "$body")"
   id="$(jq -r '.result.message_id // empty' <<<"$r" 2>/dev/null || true)"

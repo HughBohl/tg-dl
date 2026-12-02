@@ -29,12 +29,23 @@ class H(BaseHTTPRequestHandler):
         self._send(404, "nf")
     def do_POST(self):
         n = int(self.headers.get("content-length", "0")); raw = self.rfile.read(n)
-        if urlparse(self.path).path.startswith("/bot"):
-            if urlparse(self.path).path != "/bot" + TOKEN.decode() + "/getFile": return self._send(401, json.dumps({"ok": False, "description": "Unauthorized"}))
-            fid = parse_qs(raw.decode()).get("file_id", [""])[0]
-            if "BIG" in fid: return self._send(400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: file is too big"}))
-            if "EVIL" in fid: return self._send(200, json.dumps({"ok": True, "result": {"file_path": "../../etc/passwd"}}))
-            return self._send(200, json.dumps({"ok": True, "result": {"file_id": fid, "file_path": "photos/file_" + fid[-6:] + ".jpg"}}))
+        path = urlparse(self.path).path
+        prefix = "/bot" + TOKEN.decode() + "/"
+        if path.startswith("/bot"):
+            if not path.startswith(prefix): return self._send(401, json.dumps({"ok": False, "description": "Unauthorized"}))
+            method = path[len(prefix):]
+            if method == "getFile":
+                fid = parse_qs(raw.decode()).get("file_id", [""])[0]
+                if "BIG" in fid: return self._send(400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: file is too big"}))
+                if "EVIL" in fid: return self._send(200, json.dumps({"ok": True, "result": {"file_path": "../../etc/passwd"}}))
+                return self._send(200, json.dumps({"ok": True, "result": {"file_id": fid, "file_path": "photos/file_" + fid[-6:] + ".jpg"}}))
+            if method in ("sendMessage", "editMessageText"):
+                try: body = json.loads(raw.decode() or "{}")
+                except Exception: body = {}
+                with open(os.path.join(OUT, "tg-msgs.jsonl"), "ab") as f:
+                    f.write((json.dumps({"method": method, "text": body.get("text") or ""}, ensure_ascii=False) + "\n").encode())
+                return self._send(200, json.dumps({"ok": True, "result": {"message_id": 1000}}))
+            return self._send(200, json.dumps({"ok": True, "result": True}))
         if urlparse(self.path).path != "/job-report": return self._send(404, "nf")
         job = json.loads(raw)["job_id"]
         if self.headers.get("x-sig", "") != sig(("report:" + job + "\n").encode() + raw): return self._send(403, "forbidden")

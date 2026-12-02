@@ -30,6 +30,25 @@ dshow() {
   printf '%s' "${p:-(gốc)}"
 }
 
+# dest_line <folder> <group:true|false> -> "📁 Lưu vào: ..." trên tin trạng thái.
+# folder có giá trị (album/47, /cd, đơn lẻ) → Tlg/<đường dẫn>;
+# folder rỗng + group=true → album mới (số sẽ báo khi xong); không thì tự chia.
+dest_line() {
+  local folder="${1:-}" group="${2:-false}" parts=()
+  folder="$(nfc "$folder")"
+  if [[ -n "$folder" ]]; then
+    local IFS=/
+    read -r -a parts <<<"$folder"
+    printf '%s' "📁 Lưu vào: $(dshow "${parts[@]}")"
+    return 0
+  fi
+  if [[ "$group" == "true" ]]; then
+    printf '%s' "📁 Lưu vào: $(dshow)/album mới (số sẽ báo khi xong)"
+  else
+    printf '%s' "📁 Lưu vào: $(dshow) (tự chia: 1 ảnh/video → đơn lẻ, album → album mới)"
+  fi
+}
+
 # resolve_dir <cha_tương_đối> <tên>: in ra tên thư mục THẬT đang có trên Drive nếu trùng (NFC, không phân biệt hoa thường),
 # nếu chưa có thì in tên đã chuẩn hóa NFC. Cần mảng RCL.
 resolve_dir() {

@@ -20,6 +20,7 @@ ACCESS_RE='CHANNEL_PRIVATE|CHANNEL_INVALID|PEER_ID_INVALID|USER_NOT_PARTICIPANT|
 AUTH_RE='AUTH_KEY_UNREGISTERED|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|not authorized'
 GROUP="${GROUP:-false}"        # true = tin nhắn có nhiều link -> luôn là album
 CUSTOM="$(nfc "${FOLDER:-}")"  # thư mục tuỳ chọn (từ /cd), chuẩn hóa NFC; rỗng = tự chia
+SAVE_LINE="$(dest_line "$CUSTOM" "$GROUP")"
 
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
 lasterr() { { grep -E -i 'error|failed|rpc' "$1" | tail -1 | sed -E 's/[[:cntrl:]]//g' | cut -c1-200 || true; } | { IFS= read -r x || true; redact "${x:-}"; }; }
@@ -46,7 +47,8 @@ render() {
   local out bar
   bar="$(st_bar "$overall")"
   out="$label · job ${JOB_ID}
-${bar} ${overall}%"
+${bar} ${overall}%
+${SAVE_LINE}"
   if [[ "$ph" == "download" ]]; then
     out+="
 ${ITEM_LBL} ${LINK_I}/${LINK_N} · ${FILES_DONE} file đã tải"
@@ -312,7 +314,9 @@ else
   fi
 fi
 DEST="$(dpath "${REL[@]}")"
-DEST_TXT="$(dshow "${REL[@]}")"; push force
+DEST_TXT="$(dshow "${REL[@]}")"
+SAVE_LINE="📁 Lưu vào: ${DEST_TXT}"
+push force
 FID="$("${RCL[@]}" lsjson --stat "$DEST" 2>/dev/null | jq -r '.ID // empty' || true)"
 FURL=""; [[ -n "$FID" ]] && FURL="https://drive.google.com/drive/folders/${FID}"
 

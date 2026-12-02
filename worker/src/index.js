@@ -278,6 +278,17 @@ function linkKey(link) {
 }
 const doneKey = (key) => `done:${key}`;
 
+// Dòng "📁 Lưu vào: ..." trên tin trạng thái (xếp hàng và đang chạy).
+// folder có giá trị (abNN / số album / /cd / đơn lẻ) → Tlg/<đường dẫn>;
+// folder rỗng + group → album mới (số sẽ báo khi xong); không group → tự chia.
+function destLine(env, job) {
+  const r = root(env);
+  const f = String(job && job.folder != null ? job.folder : "").normalize("NFC");
+  if (f) return `📁 Lưu vào: ${r}/${f}`;
+  if (job && job.group) return `📁 Lưu vào: ${r}/album mới (số sẽ báo khi xong)`;
+  return `📁 Lưu vào: ${r} (tự chia: 1 ảnh/video → đơn lẻ, album → album mới)`;
+}
+
 // Tên thư mục để hiển thị: "album/17" -> "album 17".
 function prettyFolder(f) {
   f = String(f || "").normalize("NFC");
@@ -721,7 +732,7 @@ async function onDestCallback(env, cb, chatId, { pid, code }, answer) {
   if (!files.length) { await answer("Không còn ảnh/video nào để tải."); await editStatus(env, chatId, msgId, "⏭ Không còn ảnh/video nào để tải."); return; }
   await answer("Đang xếp hàng…");
   const group = code !== "s"; // Album mới luôn là album (kể cả 1 mục); Đơn lẻ = không group
-  const folder = "";
+  const folder = code === "s" ? "đơn lẻ" : "";
   const note = code === "s"
     ? "📄 Tải vào đơn lẻ."
     : `🆕 Tải ${files.length} ảnh/video vào album mới.`;
@@ -919,7 +930,7 @@ async function onActCallback(env, cb, chatId, { pid, code }, answer) {
   const kind = code[0];
   let links = p.links, folder, group = true, note;
   if (code === "n") { folder = ""; note = `🔁 Tải ${links.length} link vào album mới.`; }
-  else if (code === "ts") { folder = ""; group = false; note = "🔁 Tải lại vào đơn lẻ."; }
+  else if (code === "ts") { folder = "đơn lẻ"; group = false; note = "🔁 Tải lại vào đơn lẻ."; }
   else if (code === "kn") { links = fresh; folder = ""; note = `⏭ Bỏ qua ${p.dups.length} link đã tải, tải ${links.length} link chưa tải vào album mới.`; }
   else if (kind === "k") { links = fresh; folder = `album/${parseInt(code.slice(1), 10)}`; note = `⏭ Bỏ qua ${p.dups.length} link đã tải, tải ${links.length} link chưa tải vào album ${code.slice(1)}.`; }
   else { folder = `album/${parseInt(code.slice(1), 10)}`; note = `🔁 Tải ${links.length} link vào album ${code.slice(1)} (file trùng tên tự thêm _2).`; }
@@ -1142,9 +1153,8 @@ async function enqueue(env, { chatId, links, files = [], account, group, folder,
   if (files.length) job.files = files;
   if (expand === false) job.expand = false;
   q.push(job);
-  const where = dest ? `${root(env)}/${dest}` : (job.group ? `${root(env)}/album/<số mới>` : `${root(env)} (tự chia: đơn lẻ / album)`);
   const what = [links.length ? `${links.length} link` : "", files.length ? `${files.length} ảnh/video chuyển tiếp` : ""].filter(Boolean).join(" + ");
-  const head = `📥 Đã xếp hàng ${what} (job ${job.job_id}, tài khoản ${account})\n📁 ${where}` +
+  const head = `📥 Đã xếp hàng ${what} (job ${job.job_id}, tài khoản ${account})\n${destLine(env, job)}` +
     (note ? `\n${note}` : "") +
     (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : "\n⏳ Đang chờ khởi động…");
   if (reuseMsgId) { job.msg_id = reuseMsgId; await editStatus(env, chatId, reuseMsgId, head, job.job_id); }
@@ -1216,7 +1226,7 @@ async function pump(env) {
     await putJSON(env, "queue", q);
     await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: jobSize(job), links: jobRefs(job), chat_id: job.chat_id, msg_id: job.msg_id });
     const what = [(job.links || []).length ? `🔗 ${job.links.length} link` : "", (job.files || []).length ? `📨 ${job.files.length} ảnh/video chuyển tiếp` : ""].filter(Boolean).join(" · ");
-    await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n${what}`, job.job_id);
+    await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n${what}\n${destLine(env, job)}`, job.job_id);
     return;
   }
   job.attempts = (job.attempts || 0) + 1;
@@ -1340,4 +1350,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL };

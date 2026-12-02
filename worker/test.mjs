@@ -1,4 +1,4 @@
-import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, destLine, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -34,6 +34,17 @@ assert.throws(() => parseOwnerIds("111,abc"));
 assert.ok(isOwner({ OWNER_ID: "111, 222" }, 222));
 assert.ok(!isOwner({ OWNER_ID: "111,222" }, "333"));
 assert.equal(firstOwner({ OWNER_ID: " 111 , 222" }), "111");
+
+// destLine: tin trạng thái ghi rõ nơi lưu
+{
+  const e = { DRIVE_ROOT_NAME: "Tlg" };
+  assert.equal(destLine(e, { folder: "album/47" }), "📁 Lưu vào: Tlg/album/47");
+  assert.equal(destLine(e, { folder: "đơn lẻ" }), "📁 Lưu vào: Tlg/đơn lẻ");
+  assert.equal(destLine(e, { folder: "Bộ sưu tập/Mới" }), "📁 Lưu vào: Tlg/Bộ sưu tập/Mới");
+  assert.equal(destLine(e, { folder: "", group: true }), "📁 Lưu vào: Tlg/album mới (số sẽ báo khi xong)");
+  assert.equal(destLine(e, { folder: "", group: false }), "📁 Lưu vào: Tlg (tự chia: 1 ảnh/video → đơn lẻ, album → album mới)");
+  assert.equal(destLine({ DRIVE_ROOT_NAME: "MyDrive" }, { folder: "album/1" }), "📁 Lưu vào: MyDrive/album/1");
+}
 
 assert.equal(parseCancelData("c:j123abc"), "j123abc");
 assert.equal(parseCancelData("c:../x"), "");
@@ -329,7 +340,7 @@ await fresh(["c/555555/1", "đơn lẻ", "single"]); await post(msg(111, L(1)));
 assert.deepEqual(labels(sent()[0]), ["Tải lại vào đơn lẻ", "Tải lại vào album mới (số lớn nhất + 1)", "❌ Hủy"]);
 pid = pidOf(sent()[0]);
 clear(); await press(111, `p:${pid}:ts`, 4242);
-d = dispatches()[0]; assert.equal(d.body.inputs.group, "false"); assert.equal(d.body.inputs.folder, "");
+d = dispatches()[0]; assert.equal(d.body.inputs.group, "false"); assert.equal(d.body.inputs.folder, "đơn lẻ");
 await fresh(); await env.STATE.put("done:c/555555/1", JSON.stringify({ f: "", k: "album", d: 0, j: "x" }));   // không rõ thư mục
 await post(msg(111, L(1)));
 assert.deepEqual(labels(sent()[0]), ["Tải lại vào album mới (số lớn nhất + 1)", "❌ Hủy"]); assert.match(sent()[0].body.text, /không rõ thư mục/);
@@ -561,7 +572,7 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   assert.equal(dispatches().length, 0);
   assert.deepEqual(labelsOf(destMsgs()[0]), ["📁 Album có sẵn", "🆕 Album mới", "📄 Đơn lẻ", "❌ Hủy"]);
   await pressD(btnOf(destMsgs()[0], ":s").callback_data);
-  di = dispatches()[0].body.inputs; assert.equal(JSON.parse(di.files).length, 1); assert.equal(di.group, "false", "nút Đơn lẻ");
+  di = dispatches()[0].body.inputs; assert.equal(JSON.parse(di.files).length, 1); assert.equal(di.group, "false", "nút Đơn lẻ"); assert.equal(di.folder, "đơn lẻ");
   assert.equal(await env.STATE.get(`count:${today_()}`), "1");
 
   // 3) debounce: tối đa 25 giây kể từ tin đầu
@@ -604,7 +615,7 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   clear(); await pressD(btnOf(asks5[1], ":s").callback_data);
   const q5 = await queueNow(); assert.equal(q5.length, 1, "lượt thứ 2 xếp hàng");
   assert.equal(q5[0].files.length, 1, "video 30 MB từ nhóm bị loại (Bot API tối đa 20 MB)");
-  assert.equal(q5[0].group, false, "còn 1 ảnh -> Đơn lẻ");
+  assert.equal(q5[0].group, false, "còn 1 ảnh -> Đơn lẻ"); assert.equal(q5[0].folder, "đơn lẻ");
   // video 30 MB từ kênh vẫn nhận (tải bằng link gốc)
   await fwdFresh();
   await post(fmsg(510, { forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: 12 }, video: { file_id: FID(510), file_unique_id: FU(510), file_size: 30 * 1024 * 1024, mime_type: "video/mp4" }, photo: undefined }));
@@ -784,6 +795,26 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   assert.equal(dispatches()[0].body.inputs.files, "[]");
   // hạn mức: 1 link album vẫn chỉ 1 lượt
   assert.equal(await env.STATE.get(`count:${today_()}`), "1");
+
+  // 12) tin trạng thái ghi nơi lưu cho chuyển tiếp
+  const allTextF = () => [...sent(), ...edits()].map((c) => c.body.text).join("\n---\n");
+  const startOfF = (t) => /🚀 Job [\w-]+: đang khởi động máy chạy… \(khoảng 30–60 giây\)/.test(t);
+  await fwdFresh(); await post(msg(111, "ab12")); await postPar([fmsg(900, { caption: "" }), fmsg(901, { caption: "" })]); await fireAlarms();
+  assert.ok(allTextF().includes("📁 Lưu vào: Tlg/album/12"));
+  assert.ok(edits().some((c) => startOfF(c.body.text) && /📨 2 ảnh\/video chuyển tiếp/.test(c.body.text) && /📁 Lưu vào: Tlg\/album\/12/.test(c.body.text)));
+
+  await fwdFresh();
+  await post(fmsg(910, { media_group_id: undefined, caption: "" })); await fireAlarms();
+  const sBtn = btnOf(destMsgs()[0], ":s");
+  clear(); await pressD(sBtn.callback_data);
+  assert.ok(allTextF().includes("📁 Lưu vào: Tlg/đơn lẻ"));
+  assert.equal(dispatches()[0].body.inputs.folder, "đơn lẻ");
+
+  await fwdFresh();
+  await postPar([fmsg(920, { caption: "" }), fmsg(921, { caption: "" })]); await fireAlarms();
+  const nBtn2 = btnOf(destMsgs()[0], ":n");
+  clear(); await pressD(nBtn2.callback_data);
+  assert.ok(allTextF().includes("📁 Lưu vào: Tlg/album mới (số sẽ báo khi xong)"));
 }
 
 // ================= /search (chỉ đọc, không tải) + menu lệnh =================
@@ -923,5 +954,43 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   env.DAILY_LIMIT = savedLimit;
   assert.equal(savedLimit, "100");
 }
+
+
+// --- tin trạng thái ghi nơi lưu (xếp hàng + đang chạy, job từ link) ---
+{
+  const allText = () => [...sent(), ...edits()].map((c) => c.body.text).join("\n---\n");
+  const startOf = (t) => /🚀 Job [\w-]+: đang khởi động máy chạy… \(khoảng 30–60 giây\)/.test(t);
+  const queueOf = (t) => /📥 Đã xếp hàng/.test(t);
+
+  // 1 link, tự chia
+  await fresh(); clear(); await post(msg(111, L(800)));
+  const t1 = allText();
+  assert.match(t1, /📁 Lưu vào: Tlg \(tự chia: 1 ảnh\/video → đơn lẻ, album → album mới\)/);
+  assert.ok(sent().some((c) => queueOf(c.body.text) && /📁 Lưu vào: Tlg \(tự chia/.test(c.body.text)), "tin xếp hàng có nơi lưu");
+  assert.ok(edits().some((c) => startOf(c.body.text) && /🔗 1 link/.test(c.body.text) && /📁 Lưu vào: Tlg \(tự chia/.test(c.body.text)), "tin đang chạy có nơi lưu");
+
+  // ab47 / số album
+  await fresh(); clear(); await post(msg(111, `${L(801)} ab47`));
+  assert.ok(edits().some((c) => startOf(c.body.text) && c.body.text.includes("📁 Lưu vào: Tlg/album/47")));
+  assert.ok(sent().some((c) => queueOf(c.body.text) && c.body.text.includes("📁 Lưu vào: Tlg/album/47")));
+
+  // /cd
+  await fresh(); await post(msg(111, "/cd Bộ sưu tập/Mới"));
+  clear(); await post(msg(111, L(802)));
+  assert.ok(allText().includes("📁 Lưu vào: Tlg/Bộ sưu tập/Mới"));
+  assert.equal(dispatches()[0].body.inputs.folder, "Bộ sưu tập/Mới");
+
+  // nhiều link → album mới chưa biết số
+  await fresh(); clear(); await post(msg(111, `${L(803)} ${L(804)}`));
+  assert.ok(allText().includes("📁 Lưu vào: Tlg/album mới (số sẽ báo khi xong)"));
+
+  // job xếp hàng (đang có job khác chạy) vẫn có dòng nơi lưu
+  await fresh(); await post(msg(111, L(930)));
+  clear(); await post(msg(111, `${L(931)} ab55`));
+  assert.equal(dispatches().length, 0);
+  assert.equal((await queueNow()).length, 1);
+  assert.ok(sent().some((c) => queueOf(c.body.text) && c.body.text.includes("📁 Lưu vào: Tlg/album/55") && /Đang chờ khởi động/.test(c.body.text)));
+}
+
 
 console.log("tests ok");
