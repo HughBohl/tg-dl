@@ -1,4 +1,4 @@
-import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -55,7 +55,11 @@ globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
   calls.push({ u, method: init.method || "GET", body });
   if (u.includes("api.telegram.org")) {
-    if (u.endsWith("/sendMessage")) return new Response(JSON.stringify({ ok: true, result: { message_id: 4242 } }));
+    if (u.endsWith("/sendMessage")) {
+      const fr = body && body.reply_markup && body.reply_markup.force_reply;
+      const id = fr ? 9000 + calls.filter((c) => c.u.endsWith("/sendMessage") && c.body && c.body.reply_markup && c.body.reply_markup.force_reply).length : 4242;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: id } }));
+    }
     if (u.endsWith("/getMyCommands")) return new Response(JSON.stringify({ ok: true, result: BOT_COMMANDS }));
     if (u.endsWith("/getChatMenuButton")) return new Response(JSON.stringify({ ok: true, result: { type: "default" } }));
     return new Response(JSON.stringify({ ok: true, result: true }));
@@ -485,7 +489,34 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
     await Promise.all(pending.splice(0));
   };
   const lastFiles = () => JSON.parse(dispatches().at(-1).body.inputs.files);
-  const fwdFresh = async () => { await fresh(); for (const k of [...env.STATE.m.keys()]) if (k.startsWith("done:f/") || k.startsWith("done:u/chana")) env.STATE.m.delete(k); doInst.clear(); };
+  const fwdFresh = async () => { await fresh(); for (const k of [...env.STATE.m.keys()]) if (k.startsWith("done:f/") || k.startsWith("done:u/chana") || k.startsWith("pending:") || k.startsWith("claimed:") || k.startsWith("fwdprompt:")) env.STATE.m.delete(k); doInst.clear(); };
+  const destMsgs = () => sent().filter((c) => /Lưu \d+ ảnh\/video này vào đâu\?/.test(c.body.text));
+  const btnOf = (m, suffix) => m.body.reply_markup.inline_keyboard.map((r) => r[0]).find((b) => b.callback_data.endsWith(suffix));
+  const labelsOf = (m) => m.body.reply_markup.inline_keyboard.map((r) => r[0].text);
+  const pressD = (data, mid = 4242) => post({ callback_query: { id: "cbd" + uid++, from: { id: 111 }, data, message: { message_id: mid, chat: { id: 111, type: "private" } } } });
+  const albumReply = (promptId, text) => post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, text, reply_to_message: { message_id: Number(promptId) } } });
+  const forceId = () => { const m = sent().filter((c) => c.body.reply_markup && c.body.reply_markup.force_reply).at(-1); return m && m.body && 0; };
+  const lastForceId = () => {
+    const idx = calls.map((c, i) => [c, i]).filter(([c]) => c.u.endsWith("/sendMessage") && c.body && c.body.reply_markup && c.body.reply_markup.force_reply).at(-1);
+    // message_id is not stored on the request; reconstruct like the mock: 9000 + count up to and including this call
+    let n = 0;
+    for (const c of calls) {
+      if (c.u.endsWith("/sendMessage") && c.body && c.body.reply_markup && c.body.reply_markup.force_reply) n++;
+      if (idx && c === idx[0]) return 9000 + n;
+    }
+    return n ? 9000 + n : 0;
+  };
+
+  assert.equal(FWD_ASK_TTL, 15 * 60);
+  assert.deepEqual(parseDestData("d:abcd1234:a"), { pid: "abcd1234", code: "a" });
+  assert.equal(parseDestData("p:abcd1234:n"), null);
+  assert.deepEqual(parseAlbumNum("47"), { n: 47 });
+  assert.deepEqual(parseAlbumNum("ab47"), { n: 47 });
+  assert.deepEqual(parseAlbumNum("AB 47"), { n: 47 });
+  assert.deepEqual(parseAlbumNum("album 47"), { n: 47 });
+  assert.deepEqual(parseAlbumNum("album/47"), { n: 47 });
+  assert.ok(parseAlbumNum("0").error); assert.ok(parseAlbumNum("100000").error); assert.ok(parseAlbumNum("hello").error);
+  assert.ok(!parseAlbumNum("/status").n && parseAlbumNum("/status").error);
 
   // 1) gom 12 ảnh chuyển tiếp (đến song song) -> chưa tải gì cho tới khi hết khoảng lặng, rồi đúng 1 job album
   await fwdFresh();
@@ -495,18 +526,28 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   const al = doInst.get("chat:111").o.state.storage.alarm;
   assert.ok(al > Date.now() && al <= Date.now() + 4100, "alarm = tin cuối + 4 giây");
   await fireAlarms();
-  assert.equal(dispatches().length, 1, "đúng 1 job");
+  assert.equal(dispatches().length, 0, "chưa xếp hàng khi chưa chọn nơi lưu");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "0", "chưa tính lượt khi mới hỏi");
+  assert.equal(doItems(111), 0, "đợt đã được xóa");
+  assert.equal(destMsgs().length, 1);
+  assert.match(destMsgs()[0].body.text, /Lưu 12 ảnh\/video này vào đâu\?/);
+  assert.ok(!/album\/77|999999/.test(destMsgs()[0].body.text), "chú thích của tin gốc bị bỏ qua");
+  assert.deepEqual(labelsOf(destMsgs()[0]), ["📁 Album có sẵn", "🆕 Album mới", "❌ Hủy"]);
+  const new12 = btnOf(destMsgs()[0], ":n").callback_data;
+  assert.ok(/^d:[a-z0-9]{8,16}:n$/.test(new12));
+  // alarm bắn lại (retry) -> không hỏi lần 2
+  const sentN = sent().length;
+  await doInst.get("chat:111").o.alarm();
+  assert.equal(dispatches().length, 0);
+  assert.equal(sent().length, sentN, "không xử lý 2 lần");
+  clear(); await pressD(new12);
+  assert.equal(dispatches().length, 1, "đúng 1 job sau khi chọn Album mới");
   let di = dispatches()[0].body.inputs;
   assert.equal(di.links, "[]"); assert.equal(di.group, "true"); assert.equal(di.folder, ""); assert.equal(di.expand, "false");
   let files = JSON.parse(di.files);
   assert.equal(files.length, 12);
   assert.deepEqual(files[0], { f: FID(100), u: FU(100), s: 50000, n: `fwd_001_${FU(100)}.jpg`, l: "" });
-  assert.ok(!di.links.includes("999999") && di.folder !== "album/77", "chú thích của tin gốc bị bỏ qua");
-  assert.equal(await env.STATE.get(`count:${today_()}`), "2", "12 ảnh = 2 lượt");
-  assert.equal(doItems(111), 0, "đợt đã được xóa");
-  assert.match(sent()[0].body.text, /12 ảnh\/video chuyển tiếp/);
-  // alarm bắn lại (retry) -> không xử lý lần 2
-  clear(); await doInst.get("chat:111").o.alarm(); assert.equal(dispatches().length + sent().length, 0, "không xử lý 2 lần");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "2", "12 ảnh = 2 lượt, chỉ khi xếp hàng");
 
   // 2) Telegram gửi lặp cùng update_id / cùng message_id -> không nhân đôi
   await fwdFresh();
@@ -517,7 +558,10 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   await Promise.all(pending.splice(0));
   assert.equal(doItems(111), 1);
   await fireAlarms();
-  di = dispatches()[0].body.inputs; assert.equal(JSON.parse(di.files).length, 1); assert.equal(di.group, "false", "1 ảnh -> đơn lẻ");
+  assert.equal(dispatches().length, 0);
+  assert.deepEqual(labelsOf(destMsgs()[0]), ["📁 Album có sẵn", "🆕 Album mới", "📄 Đơn lẻ", "❌ Hủy"]);
+  await pressD(btnOf(destMsgs()[0], ":s").callback_data);
+  di = dispatches()[0].body.inputs; assert.equal(JSON.parse(di.files).length, 1); assert.equal(di.group, "false", "nút Đơn lẻ");
   assert.equal(await env.STATE.get(`count:${today_()}`), "1");
 
   // 3) debounce: tối đa 25 giây kể từ tin đầu
@@ -548,17 +592,26 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   const ch = (i, id) => fmsg(i, { forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: id, date: 1 } });
   await postPar([ch(500, 10), ch(501, 11), fmsg(502), fmsg(503, { video: { file_id: FID(503), file_unique_id: FU(503), file_size: 30 * 1024 * 1024, mime_type: "video/mp4" }, photo: undefined })]);
   await fireAlarms();
-  assert.equal(dispatches().length, 1); const q5 = await queueNow(); assert.equal(q5.length, 1, "lượt thứ 2 xếp hàng");
+  assert.equal(dispatches().length, 0);
+  const asks5 = destMsgs();
+  assert.equal(asks5.length, 2, "mỗi nguồn một câu hỏi nơi lưu");
+  const txt5 = asks5.map((x) => x.body.text).join("\n");
+  assert.match(txt5, /2 nguồn khác nhau/); assert.match(txt5, /lớn hơn 20 MB/);
+  clear(); await pressD(btnOf(asks5[0], ":n").callback_data);
+  assert.equal(dispatches().length, 1);
   files = lastFiles();
   assert.deepEqual(files.map((f) => f.l), ["https://t.me/chanA/10", "https://t.me/chanA/11"]);
+  clear(); await pressD(btnOf(asks5[1], ":s").callback_data);
+  const q5 = await queueNow(); assert.equal(q5.length, 1, "lượt thứ 2 xếp hàng");
   assert.equal(q5[0].files.length, 1, "video 30 MB từ nhóm bị loại (Bot API tối đa 20 MB)");
-  assert.equal(q5[0].group, false, "còn 1 ảnh -> đơn lẻ");
-  const txt5 = sent().map((x) => x.body.text).join("\n");
-  assert.match(txt5, /2 nguồn khác nhau/); assert.match(txt5, /lớn hơn 20 MB/);
+  assert.equal(q5[0].group, false, "còn 1 ảnh -> Đơn lẻ");
   // video 30 MB từ kênh vẫn nhận (tải bằng link gốc)
   await fwdFresh();
   await post(fmsg(510, { forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: 12 }, video: { file_id: FID(510), file_unique_id: FU(510), file_size: 30 * 1024 * 1024, mime_type: "video/mp4" }, photo: undefined }));
-  await fireAlarms(); assert.equal(lastFiles()[0].l, "https://t.me/chanA/12"); assert.equal(lastFiles()[0].n, `fwd_001_${FU(510)}.mp4`);
+  await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
+  assert.equal(lastFiles()[0].l, "https://t.me/chanA/12"); assert.equal(lastFiles()[0].n, `fwd_001_${FU(510)}.mp4`);
+  assert.equal(dispatches()[0].body.inputs.group, "true", "1 mục bấm Album mới -> album mới, không phải đơn lẻ");
 
   // 6) tin chuyển tiếp không có media: chữ không link -> im lặng rồi báo 1 lần; tài liệu PDF -> bỏ qua; chữ có link -> đi đường link
   await fwdFresh();
@@ -573,20 +626,33 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   await fwdFresh();
   await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, text: "mô tả", forward_origin: { type: "user" } } });
   await postPar([fmsg(610), fmsg(611)]); await fireAlarms();
-  assert.equal(lastFiles().length, 2); assert.match(sent()[0].body.text, /Bỏ qua 1 tin không phải ảnh\/video/);
+  assert.match(destMsgs()[0].body.text, /Bỏ qua 1 tin không phải ảnh\/video/);
+  assert.match(destMsgs()[0].body.text, /Lưu 2 ảnh\/video này vào đâu\?/);
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
+  assert.equal(lastFiles().length, 2);
 
   // 7) hạn mức ngày: đã dùng 29, 12 ảnh = 2 lượt -> từ chối; tối đa MAX_PER_MSG mục mỗi đợt
   await fwdFresh(); await env.STATE.put(`count:${today_()}`, "29");
   await postPar(Array.from({ length: 12 }, (_, k) => fmsg(700 + k))); await fireAlarms();
-  assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày.*12 ảnh\/video chuyển tiếp = 2 lượt/);
+  assert.equal(dispatches().length, 0);
+  assert.equal(await env.STATE.get(`count:${today_()}`), "29", "câu hỏi không tính lượt");
+  assert.match(destMsgs()[0].body.text, /Lưu 12 ảnh\/video này vào đâu\?/);
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
+  assert.equal(dispatches().length, 0);
+  assert.match((edits()[0] || sent()[0]).body.text, /Vượt giới hạn ngày.*12 ảnh\/video chuyển tiếp = 2 lượt/);
+  assert.equal(await env.STATE.get(`count:${today_()}`), "29");
   await fwdFresh(); env.MAX_PER_MSG = "5";
   await postPar(Array.from({ length: 7 }, (_, k) => fmsg(720 + k))); await fireAlarms();
-  assert.equal(lastFiles().length, 5); assert.match(sent()[0].body.text, /tối đa 5 ảnh\/video: bỏ 2 mục/);
+  assert.match(destMsgs()[0].body.text, /tối đa 5 ảnh\/video: bỏ 2 mục/);
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
+  assert.equal(lastFiles().length, 5);
   delete env.MAX_PER_MSG;
 
   // 8) đang trong hàng chờ -> không xếp lại; đã tải (báo cáo theo file_unique_id) -> hỏi album như link
   await fwdFresh();
-  await postPar([fmsg(800), fmsg(801)]); await fireAlarms(); const jobF = dispatches()[0].body.inputs.job_id;
+  await postPar([fmsg(800), fmsg(801)]); await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
+  const jobF = dispatches()[0].body.inputs.job_id;
   clear(); await postPar([fmsg(800), fmsg(801)]); await fireAlarms();
   assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /đang trong hàng chờ\/đang tải/);
   const rr = await report({ job_id: jobF, folder: "album/50", kind: "album", items: [{ link: "", fu: FU(800), pairs: [] }, { link: "", fu: FU(801) }, { fu: "../bad" }] });
@@ -598,6 +664,7 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   const ask = sent()[0].body; assert.match(ask.text, /2 ảnh\/video đã nằm trong album 50/); assert.match(ask.text, /ảnh\/video chuyển tiếp …/);
   const kbtn = ask.reply_markup.inline_keyboard.map((r) => r[0].callback_data).find((x) => x.endsWith(":k50"));
   assert.ok(kbtn, "có nút tải tiếp vào album 50");
+  assert.ok(ask.reply_markup.inline_keyboard.some((r) => r[0].text === "📁 Album có sẵn" && r[0].callback_data.endsWith(":a")), "hợp nhất: có nút Album có sẵn");
   clear(); await post({ callback_query: { id: "cbf", from: { id: 111 }, data: kbtn, message: { message_id: 4242, chat: { id: 111, type: "private" } } } });
   di = dispatches()[0].body.inputs; assert.equal(di.folder, "album/50"); assert.equal(di.links, "[]");
   assert.deepEqual(JSON.parse(di.files).map((f) => f.u), [FU(802)], "chỉ tải ảnh chưa tải");
@@ -616,11 +683,99 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   // 10) lỗi khi xử lý (GitHub sập) -> báo lỗi tiếng Việt, đợt đã xóa (không lặp)
   await fwdFresh();
   await post(fmsg(950));
+  await fireAlarms();
+  assert.equal(doItems(111), 0); assert.equal((await queueNow()).length, 0, "chưa xếp hàng khi mới hỏi");
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (u, init) => { if (String(u).includes("/runs?")) throw new Error("network down"); return realFetch(u, init); };
-  await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":n").callback_data);
   globalThis.fetch = realFetch;
-  assert.equal(doItems(111), 0); assert.equal((await queueNow()).length, 1, "job vẫn nằm trong hàng chờ, cron sẽ chạy lại");
+  assert.equal((await queueNow()).length, 1, "job vẫn nằm trong hàng chờ, cron sẽ chạy lại");
+
+  // 12) Album có sẵn + ForceReply: số album, nhập sai, không nuốt lệnh/link, hết hạn, nút 1 lần, Hủy, hợp nhất câu hỏi trùng
+  await fwdFresh();
+  await postPar([fmsg(960), fmsg(961)]); await fireAlarms();
+  const dest12 = destMsgs()[0];
+  const aBtn = btnOf(dest12, ":a").callback_data;
+  const nBtn = btnOf(dest12, ":n").callback_data;
+  clear(); await pressD(aBtn);
+  assert.equal(dispatches().length, 0);
+  assert.equal(await env.STATE.get(`count:${today_()}`), "0");
+  assert.match(edits()[0].body.text, /Đã chọn album có sẵn/);
+  const fr = sent().find((c) => c.body.reply_markup && c.body.reply_markup.force_reply);
+  assert.ok(fr && fr.body.reply_markup.force_reply);
+  assert.match(fr.body.text, /Nhập số album \(vd 47\)/);
+  const promptId = lastForceId();
+  // nút chỉ dùng 1 lần
+  clear(); await pressD(nBtn);
+  assert.match(calls.find((c) => c.u.endsWith("/answerCallbackQuery")).body.text, /đã chọn rồi/i);
+  assert.equal(dispatches().length, 0);
+  // nhập sai -> hỏi lại
+  clear(); await albumReply(promptId, "abc");
+  assert.equal(dispatches().length, 0);
+  assert.match(sent()[0].body.text, /không hợp lệ/i);
+  assert.equal(sent()[0].body.reply_markup.force_reply, true);
+  const prompt2 = lastForceId();
+  clear(); await albumReply(prompt2, "0");
+  assert.match(sent()[0].body.text, /không hợp lệ/i);
+  const prompt3 = lastForceId();
+  // không nuốt /status
+  clear(); await albumReply(prompt3, "/status");
+  assert.match(sent()[0].body.text, /Hôm nay:/);
+  assert.equal(dispatches().length, 0);
+  // không nuốt link
+  clear(); await albumReply(prompt3, L(80));
+  assert.equal(JSON.parse(dispatches()[0].body.inputs.links)[0], L(80));
+  const countAfterLink = parseInt(await env.STATE.get(`count:${today_()}`), 10);
+  // 47 vẫn nhận trên cùng prompt (xóa job link đang chạy để job album được dispatch, dễ kiểm tra)
+  await env.STATE.delete("active"); await env.STATE.put("queue", "[]");
+  clear(); await albumReply(prompt3, "47");
+  di = dispatches()[0].body.inputs;
+  assert.equal(di.folder, "album/47"); assert.equal(di.group, "true");
+  assert.equal(JSON.parse(di.files).length, 2);
+  assert.ok(parseInt(await env.STATE.get(`count:${today_()}`), 10) > countAfterLink);
+
+  await fwdFresh();
+  await postPar([fmsg(970), fmsg(971)]); await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":a").callback_data);
+  const pAb = lastForceId(); clear(); await albumReply(pAb, "ab48");
+  assert.equal(dispatches()[0].body.inputs.folder, "album/48");
+
+  await fwdFresh();
+  await postPar([fmsg(972), fmsg(973)]); await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":a").callback_data);
+  const pAlb = lastForceId(); clear(); await albumReply(pAlb, "album 49");
+  assert.equal(dispatches()[0].body.inputs.folder, "album/49");
+
+  await fwdFresh();
+  await post(fmsg(974)); await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":x").callback_data);
+  assert.equal(dispatches().length, 0);
+  assert.match(edits()[0].body.text, /Đã hủy, không tải gì/);
+  assert.equal(await env.STATE.get(`count:${today_()}`), "0");
+
+  await fwdFresh();
+  await post(fmsg(975)); await fireAlarms();
+  await pressD(btnOf(destMsgs()[0], ":a").callback_data);
+  const pExpKey = [...env.STATE.m.keys()].find((k) => k.startsWith("pending:"));
+  const pExp = JSON.parse(await env.STATE.get(pExpKey));
+  pExp.wait_at = Date.now() - (FWD_ASK_TTL + 1) * 1000;
+  await env.STATE.put(pExpKey, JSON.stringify(pExp));
+  const pExpId = lastForceId(); clear(); await albumReply(pExpId, "47");
+  assert.equal(dispatches().length, 0);
+  assert.match(sent()[0].body.text, /hết hạn/);
+  assert.equal(await env.STATE.get(`count:${today_()}`), "0");
+
+  // từ câu hỏi trùng: Album có sẵn rồi nhập 51 -> tải tất cả vào album 51
+  await fwdFresh();
+  await env.STATE.put(`done:f/${FU(980)}`, JSON.stringify({ f: "album/50", k: "album", d: Date.UTC(2026, 10, 29, 3), j: "jold50" }));
+  await postPar([fmsg(980), fmsg(981)]); await fireAlarms();
+  const aFromDup = sent()[0].body.reply_markup.inline_keyboard.map((r) => r[0]).find((b) => /:a$/.test(b.callback_data) && b.text.includes("Album có sẵn"));
+  assert.ok(aFromDup, "câu hỏi trùng có nút Album có sẵn");
+  clear(); await pressD(aFromDup.callback_data);
+  const pDup = lastForceId(); clear(); await albumReply(pDup, "51");
+  di = dispatches()[0].body.inputs;
+  assert.equal(di.folder, "album/51");
+  assert.equal(JSON.parse(di.files).length, 2);
 
   // 11) /one: không tự lấy cả album; link thường: expand=true
   await fwdFresh(); await post(msg(111, `/one ${L(70)}`));

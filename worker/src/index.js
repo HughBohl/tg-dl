@@ -11,6 +11,7 @@ const STALE_ACTIVE_MS = 4 * 3600_000;
 const JOB_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const PID_RE = /^[a-z0-9]{8,16}$/;
 const PENDING_TTL = 86400; // nút hỏi "tải lại?" hết hạn sau 24 giờ
+const FWD_ASK_TTL = 15 * 60; // câu hỏi nơi lưu khi chuyển tiếp (kèm ForceReply) hết hạn sau 15 phút
 // Chuyển tiếp: gom theo khoảng lặng (debounce) trong 1 Durable Object / chat -> 1 lượt tải.
 const BOTAPI_MAX = 20 * 1024 * 1024;   // Bot API getFile chỉ tải được file <= 20 MB
 const FWD_QUIET_MS = 4000;             // im lặng 4 giây sau tin cuối -> gom xong
@@ -34,7 +35,9 @@ Gửi link tin nhắn. Bot tự chia thư mục:
   Chỉ muốn đúng 1 tin đó: /one <link…>
 
 📨 Chuyển tiếp: chọn nhiều ảnh/video trong nhóm/kênh → Chuyển tiếp → bot này. Bot đợi ~4 giây sau tin cuối rồi gom TẤT CẢ thành 1 lượt:
-  1 ảnh/video → đơn lẻ · nhiều → album/<số mới> · muốn album có sẵn: gửi abNN (vd ab42) ngay trước/sau khi chuyển tiếp hoặc ghi vào ô bình luận lúc chuyển tiếp.
+  Gom xong, nếu không có abNN: bot hỏi "Lưu N ảnh/video này vào đâu?" với nút 📁 Album có sẵn / 🆕 Album mới / ❌ Hủy (thêm 📄 Đơn lẻ nếu chỉ 1 mục).
+  Bấm Album có sẵn rồi nhập 47, ab47 hoặc album 47 (1–99999; chưa có thì tạo). Nhập sai thì hỏi lại. Hết hạn 15 phút, nút chỉ dùng 1 lần.
+  Muốn bỏ qua câu hỏi: gửi abNN (vd ab42) ngay trước/sau khi chuyển tiếp hoặc ghi vào ô bình luận lúc chuyển tiếp.
   Từ kênh: tải bản gốc bằng tài khoản phụ. Từ nhóm (không có link gốc): tải qua bot, mỗi file tối đa 20 MB (ảnh luôn được; video lớn hơn → gửi link tin gốc).
   Chú thích của tin gốc bị bỏ qua. 10 ảnh/video chuyển tiếp tính 1 lượt/ngày.
 
@@ -620,10 +623,144 @@ async function planForward(env, chatId, files, n, note) {
   if (!target) {
     const dups = await findDups(env, refs);
     if (dups.length) return askChoice(env, chatId, { links: refs, dups, account: "auto", note, files, expand: false });
-  } else note = (note ? note + "\n" : "") + `📌 Theo ab${n}: tải tất cả vào album ${n}.`;
+    return askFwdDest(env, chatId, { files, note });
+  }
+  note = (note ? note + "\n" : "") + `📌 Theo ab${n}: tải tất cả vào album ${n}.`;
   const r = await enqueue(env, { chatId, links: [], files, account: "auto", group: files.length > 1 || !!target, folder: target || undefined, note, expand: false });
   if (!r.ok) return say(env, r.text, chatId);
 }
+
+// Hỏi nơi lưu khi chuyển tiếp không có abNN (chưa tính lượt). Nút 1 lần, hết hạn 15 phút.
+function parseDestData(d) {
+  const m = /^d:([a-z0-9]{8,16}):([ansx])$/.exec(String(d || ""));
+  return m ? { pid: m[1], code: m[2] } : null;
+}
+// "47" | "ab47" | "album 47" | "album/47" -> {n} hoặc {error}
+function parseAlbumNum(text) {
+  const s = String(text || "").trim();
+  const m = /^(?:ab\s*|album\s*\/?\s*)?(\d{1,5})$/i.exec(s);
+  if (!m) return { error: "Số album không hợp lệ. Nhập số từ 1 đến 99999 (vd 47, ab47 hoặc album 47)." };
+  const n = parseInt(m[1], 10);
+  if (n < 1 || n > 99999) return { error: "Số album không hợp lệ. Nhập số từ 1 đến 99999 (vd 47, ab47 hoặc album 47)." };
+  return { n };
+}
+
+async function askFwdDest(env, chatId, { files, note }) {
+  const pid = newPid();
+  const n = files.length;
+  const single = n === 1;
+  const codes = single ? ["a", "n", "s", "x"] : ["a", "n", "x"];
+  const rows = [
+    [{ text: "📁 Album có sẵn", callback_data: `d:${pid}:a` }],
+    [{ text: "🆕 Album mới", callback_data: `d:${pid}:n` }],
+  ];
+  if (single) rows.push([{ text: "📄 Đơn lẻ", callback_data: `d:${pid}:s` }]);
+  rows.push([{ text: "❌ Hủy", callback_data: `d:${pid}:x` }]);
+  let text = `Lưu ${n} ảnh/video này vào đâu?`;
+  if (note) text += `\n${note}`;
+  const entry = { v: 3, chat_id: chatId, files, links: files.map(fileRef), codes, account: "auto", msg_id: "", created: Date.now(), expand: false, note: note || "" };
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: FWD_ASK_TTL });
+  const r = await tg(env, "sendMessage", { chat_id: String(chatId), text: text.slice(0, 4000), reply_markup: { inline_keyboard: rows }, disable_web_page_preview: true });
+  const j = await r.json().catch(() => ({}));
+  const mid = j && j.result && j.result.message_id ? String(j.result.message_id) : "";
+  if (!mid) { await env.STATE.delete(`pending:${pid}`); return; }
+  entry.msg_id = mid;
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: FWD_ASK_TTL });
+}
+
+async function startAlbumPrompt(env, chatId, p, pid, fromMsgId, again) {
+  const entry = {
+    v: 3, wait: "album", chat_id: chatId, files: p.files || [], links: p.links || [],
+    account: p.account || "auto", created: p.created || Date.now(), wait_at: Date.now(),
+    expand: false, note: p.note || "", src_msg: fromMsgId || p.src_msg || p.msg_id || "",
+  };
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: FWD_ASK_TTL });
+  const text = again
+    ? `${again}\nNhập số album (vd 47, ab47 hoặc album 47).`
+    : "Nhập số album (vd 47)";
+  const r = await tg(env, "sendMessage", {
+    chat_id: String(chatId), text: text.slice(0, 4000),
+    reply_markup: { force_reply: true, input_field_placeholder: "47, ab47 hoặc album 47", selective: true },
+    disable_web_page_preview: true,
+  });
+  const j = await r.json().catch(() => ({}));
+  const mid = j && j.result && j.result.message_id ? String(j.result.message_id) : "";
+  if (!mid) { await say(env, "⚠️ Không gửi được câu hỏi số album. Hãy gửi abNN hoặc chuyển tiếp lại.", chatId); return; }
+  entry.prompt_id = mid;
+  await putJSON(env, `pending:${pid}`, entry, { expirationTtl: FWD_ASK_TTL });
+  await env.STATE.put(`fwdprompt:${chatId}:${mid}`, pid, { expirationTtl: FWD_ASK_TTL });
+  if (entry.src_msg) await env.STATE.put(`fwdprompt:${chatId}:${entry.src_msg}`, pid, { expirationTtl: FWD_ASK_TTL });
+}
+
+async function onDestCallback(env, cb, chatId, { pid, code }, answer) {
+  if (configured(env).length) return answer("Bot chưa cấu hình xong.");
+  const msgId = cb.message ? String(cb.message.message_id) : "";
+  if (await env.STATE.get(`claimed:${pid}`)) return answer("Bạn đã chọn rồi.");
+  const p = await getJSON(env, `pending:${pid}`, null);
+  if (!p || p.v !== 3 || p.wait === "album") {
+    await answer("Yêu cầu này đã hết hạn.");
+    await editStatus(env, chatId, msgId, "⌛ Yêu cầu này đã hết hạn (quá 15 phút). Hãy chuyển tiếp lại nếu vẫn muốn tải.");
+    return;
+  }
+  if (String(p.chat_id) !== String(chatId) || (p.msg_id && msgId && String(p.msg_id) !== msgId) || !(p.codes || []).includes(code)) return answer("Nút không hợp lệ.");
+  if (code === "a") {
+    await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
+    await answer("Nhập số album.");
+    await editStatus(env, chatId, msgId, "📁 Đã chọn album có sẵn. Nhập số album (vd 47, ab47 hoặc album 47).\nHết hạn sau 15 phút.");
+    return startAlbumPrompt(env, chatId, p, pid, msgId);
+  }
+  await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
+  await env.STATE.delete(`pending:${pid}`);
+  if (code === "x") {
+    await answer("Đã hủy.");
+    await editStatus(env, chatId, msgId, "❌ Đã hủy, không tải gì.");
+    return;
+  }
+  const files = p.files || [];
+  if (!files.length) { await answer("Không còn ảnh/video nào để tải."); await editStatus(env, chatId, msgId, "⏭ Không còn ảnh/video nào để tải."); return; }
+  await answer("Đang xếp hàng…");
+  const group = code !== "s"; // Album mới luôn là album (kể cả 1 mục); Đơn lẻ = không group
+  const folder = "";
+  const note = code === "s"
+    ? "📄 Tải vào đơn lẻ."
+    : `🆕 Tải ${files.length} ảnh/video vào album mới.`;
+  const r = await enqueue(env, { chatId, links: [], files, account: p.account || "auto", group, folder, jobId: `j${pid}`, reuseMsgId: msgId, note, expand: false });
+  if (!r.ok) await editStatus(env, chatId, msgId, r.text);
+}
+
+// Trả lời ForceReply số album. "skip" = để handle xử lý lệnh/link bình thường (không nuốt).
+async function answerFwdAlbum(env, msg, chatId) {
+  const replyTo = msg.reply_to_message && Number(msg.reply_to_message.message_id);
+  if (!Number.isSafeInteger(replyTo) || replyTo <= 0) return "skip";
+  const pid = await env.STATE.get(`fwdprompt:${chatId}:${replyTo}`);
+  if (!pid || !PID_RE.test(pid)) return "skip";
+  const text = String(msg.text || "").trim();
+  if (text.startsWith("/") || planLinksSafe(text).length) return "skip";
+  const p = await getJSON(env, `pending:${pid}`, null);
+  if (!p || p.v !== 3 || p.wait !== "album" || String(p.chat_id) !== String(chatId)) {
+    await say(env, "⌛ Yêu cầu nhập số album đã hết hạn (quá 15 phút). Hãy chuyển tiếp lại nếu vẫn muốn tải.", chatId);
+    return "done";
+  }
+  const age = Date.now() - (p.wait_at || p.created || 0);
+  if (age > FWD_ASK_TTL * 1000) {
+    await env.STATE.delete(`pending:${pid}`);
+    await say(env, "⌛ Yêu cầu nhập số album đã hết hạn (quá 15 phút). Hãy chuyển tiếp lại nếu vẫn muốn tải.", chatId);
+    return "done";
+  }
+  const num = parseAlbumNum(text);
+  if (num.error) {
+    await startAlbumPrompt(env, chatId, p, pid, p.src_msg, num.error);
+    return "retry";
+  }
+  const files = p.files || [];
+  if (!files.length) { await env.STATE.delete(`pending:${pid}`); await say(env, "⏭ Không còn ảnh/video nào để tải.", chatId); return "done"; }
+  await env.STATE.delete(`pending:${pid}`);
+  const note = `📌 Album có sẵn: tải ${files.length} ảnh/video vào album ${num.n}.`;
+  const r = await enqueue(env, { chatId, links: [], files, account: p.account || "auto", group: true, folder: `album/${num.n}`, jobId: `j${pid}`, reuseMsgId: p.src_msg || "", note, expand: false });
+  if (!r.ok) await say(env, r.text, chatId);
+  return "done";
+}
+
 
 // ---------------- hủy ----------------
 async function activeRuns(env) {
@@ -678,7 +815,7 @@ function parseTarget(text) {
 // Dữ liệu nút lựa chọn: p:<pid>:<mã>  (k<N> tải tiếp link chưa tải vào album N · t<N> tải tất cả vào album N · n tải tất cả vào album mới
 // · kn tải link chưa tải vào album mới · ts tải lại vào đơn lẻ · x hủy)
 function parseActData(d) {
-  const m = /^p:([a-z0-9]{8,16}):(k\d{1,5}|t\d{1,5}|n|kn|ts|x)$/.exec(String(d || ""));
+  const m = /^p:([a-z0-9]{8,16}):(k\d{1,5}|t\d{1,5}|n|kn|ts|x|a)$/.exec(String(d || ""));
   return m ? { pid: m[1], code: m[2] } : null;
 }
 const albumOf = (f) => { const m = /^album\/(\d{1,5})$/i.exec(String(f || "").normalize("NFC")); return m ? parseInt(m[1], 10) : 0; };
@@ -731,6 +868,8 @@ function buildChoice(links, dups) {
 
 async function onCallback(env, cb, chatId) {
   const answer = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text }).catch(() => {});
+  const dest = parseDestData(cb.data);
+  if (dest) return onDestCallback(env, cb, chatId, dest, answer);
   const act = parseActData(cb.data);
   if (act) return onActCallback(env, cb, chatId, act, answer);
   const dup = parseDupData(cb.data);
@@ -761,6 +900,12 @@ async function onActCallback(env, cb, chatId, { pid, code }, answer) {
     return;
   }
   if (String(p.chat_id) !== String(chatId) || (p.msg_id && msgId && String(p.msg_id) !== msgId) || !p.codes.includes(code)) return answer("Nút không hợp lệ.");
+  if (code === "a") {
+    await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
+    await answer("Nhập số album.");
+    await editStatus(env, chatId, msgId, "📁 Đã chọn album có sẵn. Nhập số album (vd 47, ab47 hoặc album 47).\nHết hạn sau 15 phút.");
+    return startAlbumPrompt(env, chatId, p, pid, msgId);
+  }
   await env.STATE.put(`claimed:${pid}`, "1", { expirationTtl: 2 * 86400 });
   await env.STATE.delete(`pending:${pid}`);
   if (code === "x") {
@@ -828,6 +973,11 @@ async function handle(env, msg, chatId) {
   const media = extractMedia(msg);
   const fwd = isForwarded(msg);
   const body = String(msg.text || "").trim();
+  // Trả lời ForceReply số album: chỉ với tin chữ, không nuốt lệnh / link / ảnh mới
+  if (!media && !fwd) {
+    const hit = await answerFwdAlbum(env, msg, chatId);
+    if (hit !== "skip") return;
+  }
   if (media || (fwd && !planLinksSafe(body).length)) return collectForward(env, msg, chatId, media);
   const text = String(msg.text || msg.caption || "").trim();
   if (!text) return;
@@ -922,6 +1072,12 @@ async function askChoice(env, chatId, { links, dups, account, note, files, expan
   const pid = newPid();
   const ch = buildChoice(links, dups);
   const isF = Array.isArray(files) && files.length > 0;
+  if (isF) { // hợp nhất: thêm "Album có sẵn" (nhập số) trước nút Hủy
+    const x = ch.rows.findIndex((r) => r[1] === "x");
+    const row = ["📁 Album có sẵn", "a"];
+    if (x >= 0) ch.rows.splice(x, 0, row); else ch.rows.push(row);
+    ch.codes = ch.rows.map((r) => r[1]);
+  }
   const word = (t) => (isF ? t.replace(/\blink\b/g, "ảnh/video") : t); // đợt chuyển tiếp: nói "ảnh/video" thay cho "link"
   const kb = { inline_keyboard: ch.rows.map(([label, code]) => [{ text: word(label), callback_data: `p:${pid}:${code}` }]) };
   let text = word(ch.text);
@@ -1183,4 +1339,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward, fmtDate, fmtDateTime, SEARCH_MAX, BOT_COMMANDS, parseDestData, parseAlbumNum, FWD_ASK_TTL };
