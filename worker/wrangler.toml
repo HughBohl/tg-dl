@@ -14,6 +14,15 @@ DRIVE_ROOT_NAME = "Tlg"
 binding = "STATE"
 id = "70f23256438e449895b0e9d708c13dfe"
 
+# Gom tin chuyển tiếp (mỗi chat 1 Durable Object, SQLite – có trong gói Free)
+[[durable_objects.bindings]]
+name = "FWD"
+class_name = "FwdBatch"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FwdBatch"]
+
 [triggers]
 crons = ["* * * * *"]
 

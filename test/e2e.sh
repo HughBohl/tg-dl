@@ -26,6 +26,7 @@ fail=0; n=0
 run() { # run <mô tả> <links_json> <account> <group> <folder> -> in mã thoát
   n=$((n+1)); local out rc
   out="$(RUNNER_TEMP="$BASE/run$n" GITHUB_WORKSPACE="$BASE" JOB_ID="e2e$n" WORKER_URL="http://127.0.0.1:18765" CHAT_ID="" LINKS="$2" ACCOUNT="$3" GROUP="$4" FOLDER="$5" \
+    FILES="${FILES_IN:-[]}" EXPAND="${EXPAND_IN:-true}" TG_API_TEST="http://127.0.0.1:18765" \
     DRIVE_ROOT=Tlg DL_DELAY=0s TDL_SESSION_SUB="$SESS" TDL_SESSION_MAIN="$SESS" CONF_RCLONE="$(cat "$BASE/rclone.conf")" \
     bash "$ROOT/scripts/download.sh" 2>&1)"; rc=$?
   echo "--- [$n] $1 (rc=$rc)"; echo "$out" | tail -6
@@ -105,6 +106,42 @@ expect "job5 báo album/20 với 3 link" '[[ "$(rep 5 .folder)" == "album/20" &&
 expect "thư mục tuỳ chọn được báo là custom" '[[ "$(rep 8 .kind)" == custom && "$(rep 8 .folder)" == "album/17" ]]'
 expect "ab42 báo album/42 (custom) kèm tin cùng album" '[[ "$(rep 12 .folder)" == "album/42" && "$(rep 12 .kind)" == custom && "$(rep 12 "[.items[1].pairs[].m]|sort|join(\",\")")" == "2,21,22" ]]'
 expect "job lỗi/không media không báo gì" '[[ ! -e "$REPORTS/e2e10.json" && ! -e "$REPORTS/e2e11.json" ]]'
+# ---------- chuyển tiếp + album (tính năng mới) ----------
+FW() { # FW <id> [size] [link] -> 1 mục file chuyển tiếp
+  printf '{"f":"AgACAgUAAxkBAAI%s_fileid_xxxx","u":"AQAD%sx","s":%s,"n":"fwd_%s_AQAD%sx.jpg","l":"%s"}' "$1" "$1" "${2:-5000}" "$1" "$1" "${3:-}"
+}
+before_alb="$(find "$FD/Tlg/album" -mindepth 1 -maxdepth 1 -type d | sed 's#.*/##' | grep -E '^[0-9]+$' | sort -n | tail -1)"
+NEXT=$((before_alb + 1))
+# F1) 3 ảnh chuyển tiếp từ nhóm (không link gốc) -> Bot API -> album mới, tên fwd_…, báo cáo theo file_unique_id
+FILES_IN="[$(FW 000001),$(FW 000002),$(FW 000003)]" run "chuyển tiếp 3 ảnh (Bot API)" '[]' auto true ""
+expect "rc=0" '[[ $LAST_RC -eq 0 ]]'
+expect "album/$NEXT có 3 file fwd_" '[[ $(find "$FD/Tlg/album/$NEXT" -maxdepth 1 -name "fwd_*" -type f | wc -l) -eq 3 ]]'
+expect "báo cáo 3 mục có fu" '[[ "$(rep $n "[.items[].fu]|join(\",\")")" == "AQAD000001x,AQAD000002x,AQAD000003x" && "$(rep $n .folder)" == "album/$NEXT" ]]'
+# F2) 1 ảnh chuyển tiếp -> đơn lẻ
+FILES_IN="[$(FW 000004)]" run "chuyển tiếp 1 ảnh" '[]' auto false ""
+expect "vào đơn lẻ" '[[ "$(rep $n .kind)" == single && -n "$(find "$FD/Tlg" -name "fwd_000004_*")" ]]'
+# F3) file quá 20 MB / Bot API báo too big / đường dẫn lạ -> lỗi rõ ràng, ảnh hợp lệ vẫn lên
+FILES_IN="[$(FW 000005 30000000),$(FW BIG006 0),$(FW EVIL07 0),$(FW 000008)]" run "lỗi Bot API" '[]' auto true "album/77"
+expect "rc=0 (ảnh hợp lệ vẫn lên, lỗi được liệt kê)" '[[ $LAST_RC -eq 0 ]]'
+expect "chỉ 1 file lên album/77" '[[ $(cnt album/77) -eq 1 ]]'
+expect "báo cáo chỉ ảnh hợp lệ" '[[ "$(rep $n "[.items[].fu]|join(\",\")")" == "AQAD000008x" ]]'
+expect "không có file ngoài thư mục (đường dẫn lạ bị chặn)" '[[ -z "$(find "$BASE" -name passwd)" ]]'
+# F4) mục chuyển tiếp từ kênh có link gốc: tdl tải (không --group), báo cáo có cả link + fu + cặp id
+FILES_IN="[$(FW 000009 0 https://t.me/c/123456/2)]" run "chuyển tiếp từ kênh (tdl)" '[]' auto false ""
+expect "báo cáo link + fu, chỉ tin 2 (không --group)" '[[ "$(rep $n ".items[0].link")" == "https://t.me/c/123456/2" && "$(rep $n ".items[0].fu")" == "AQAD000009x" && "$(rep $n "[.items[0].pairs[].m]|join(\",\")")" == "2" ]]'
+# F5) link gốc bị chặn (sub CHANNEL_PRIVATE) -> dự phòng Bot API
+FILES_IN="[$(FW 000010 0 https://t.me/c/123456/4)]" run "kênh bị chặn -> Bot API" '[]' sub false ""
+expect "rc=0 nhờ Bot API" '[[ $LAST_RC -eq 0 && -n "$(find "$FD/Tlg" -name "fwd_000010_*")" ]]'
+# F6) link 1 ảnh trong album -> tự lấy cả album; link khác cùng album trong cùng tin không tải trùng
+NEXT2="$(find "$FD/Tlg/album" -mindepth 1 -maxdepth 1 -type d | sed 's#.*/##' | grep -E '^[0-9]+$' | sort -n | tail -1)"; NEXT2=$((NEXT2 + 1))
+run "album: 3 link cùng album" "$(L 2 21 22)" auto true ""
+expect "album/$NEXT2 đúng 3 file (không trùng)" '[[ $(cnt album/$NEXT2) -eq 3 ]]'
+expect "báo cáo đủ 3 link" '[[ "$(rep $n ".items|length")" == 3 ]]'
+# F7) /one (expand=false): chỉ đúng tin trong link
+EXPAND_IN=false run "/one: không lấy cả album" "$(L 2)" auto false ""
+expect "1 file vào đơn lẻ" '[[ "$(rep $n .kind)" == single ]]'
+unset FILES_IN EXPAND_IN
+
 # bộ đọc % tiến độ: lấy % của tracker đang chạy (khung go-pretty), bỏ qua "done!"
 source "$ROOT/scripts/lib.sh"
 printf 'a.mp4  10.0%% [=>   ] [1MiB in 1s]\n\x1b[1A\x1b[Ka.mp4 done!\n\x1b[1A\x1b[Kb.mp4  42.7%% [===>  ] [3MiB in 2s; 1MiB/s]\n' > "$BASE/pct.log"

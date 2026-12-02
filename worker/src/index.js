@@ -2,6 +2,7 @@
 // xếp hàng việc tải, gọi GitHub Actions, nhận nút "❌ Hủy" (callback_query).
 // Secrets (đặt bằng dashboard/wrangler, KHÔNG để trong code): TG_BOT_TOKEN, OWNER_ID, GH_PAT
 // Vars: GH_REPO, GH_WORKFLOW, DAILY_LIMIT, MAX_PER_MSG, DRIVE_ROOT_NAME. KV binding: STATE
+// Durable Object binding: FWD (class FwdBatch) – gom các tin chuyển tiếp (ảnh/video) thành 1 lượt tải, không đua dữ liệu.
 
 const LINK_RE = /https?:\/\/(?:t|telegram)\.me\/(c\/\d{5,20}(?:\/\d{1,10})?|[A-Za-z][A-Za-z0-9_]{3,31}(?:\/\d{1,10})?)\/(\d{1,10})(?:-(\d{1,10}))?/g;
 const MAX_RANGE = 50;
@@ -10,6 +11,15 @@ const STALE_ACTIVE_MS = 4 * 3600_000;
 const JOB_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const PID_RE = /^[a-z0-9]{8,16}$/;
 const PENDING_TTL = 86400; // nút hỏi "tải lại?" hết hạn sau 24 giờ
+// Chuyển tiếp: gom theo khoảng lặng (debounce) trong 1 Durable Object / chat -> 1 lượt tải.
+const BOTAPI_MAX = 20 * 1024 * 1024;   // Bot API getFile chỉ tải được file <= 20 MB
+const FWD_QUIET_MS = 4000;             // im lặng 4 giây sau tin cuối -> gom xong
+const FWD_MAX_WAIT_MS = 25000;         // tối đa 25 giây kể từ tin đầu (tránh chờ mãi)
+const FWD_MAX_STORE = 150;             // giữ tối đa 150 tin mỗi đợt (phần dư báo bỏ)
+const FWD_PER_UNIT = 10;               // hạn mức ngày: 10 ảnh/video chuyển tiếp = 1 lượt (bằng 1 link album)
+const FID_RE = /^[A-Za-z0-9_-]{20,255}$/;
+const FUID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+const FNAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
 const root = (env) => (env.DRIVE_ROOT_NAME || "Tlg");
 
@@ -20,6 +30,13 @@ Gửi link tin nhắn. Bot tự chia thư mục:
 • 1 link, tin là album (nhiều ảnh/video) → Tlg/album/<số mới> (số lớn nhất + 1)
 • Nhiều link trong CÙNG 1 tin nhắn (cách nhau bằng dấu cách, xuống dòng hoặc dấu phẩy) → coi là 1 album, luôn vào Tlg/album/<số mới>
 • Khoảng link: https://t.me/c/123456/1521-1530 (tối đa ${MAX_RANGE} tin)
+• Link 1 ảnh nằm trong album → bot tự tải CẢ album (các tin cùng nhóm quanh đó, ±10 tin). Link thứ 2 trong cùng album không bị tải trùng.
+  Chỉ muốn đúng 1 tin đó: /one <link…>
+
+📨 Chuyển tiếp: chọn nhiều ảnh/video trong nhóm/kênh → Chuyển tiếp → bot này. Bot đợi ~4 giây sau tin cuối rồi gom TẤT CẢ thành 1 lượt:
+  1 ảnh/video → đơn lẻ · nhiều → album/<số mới> · muốn album có sẵn: gửi abNN (vd ab42) ngay trước/sau khi chuyển tiếp hoặc ghi vào ô bình luận lúc chuyển tiếp.
+  Từ kênh: tải bản gốc bằng tài khoản phụ. Từ nhóm (không có link gốc): tải qua bot, mỗi file tối đa 20 MB (ảnh luôn được; video lớn hơn → gửi link tin gốc).
+  Chú thích của tin gốc bị bỏ qua. 10 ảnh/video chuyển tiếp tính 1 lượt/ngày.
 
 📌 Chọn album ngay trong tin: thêm abNN (NN từ 1 đến 99999) cạnh link, vd:
   https://t.me/c/123456/15 ab42   → tải TẤT CẢ link trong tin vào Tlg/album/42 (chưa có thì tạo)
@@ -31,6 +48,7 @@ Link đã tải trước đây (không có abNN): bot báo đã lưu ở album n
 /main <link…>  – ép dùng tài khoản chính
 /sub <link…>   – chỉ dùng tài khoản phụ
 /force <link…> – tải luôn theo cách tự chia, không hỏi dù link đã tải trước đây
+/one <link…>   – chỉ tải đúng tin trong link, không tự lấy cả album
 
 Chọn thư mục thủ công:
 /cd <đường dẫn> – CHỈ áp dụng cho lần tải kế tiếp (vd: /cd album/17), tính từ thư mục gốc; nếu tin có abNN thì abNN thắng
@@ -265,7 +283,76 @@ const fmtDate = (ms) => {
   const d = new Date(ms + 7 * 3600_000).toISOString();
   return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
 };
-const shortLink = (l) => String(l).replace(/^https?:\/\//, "");
+const shortLink = (l) => String(l).startsWith("tgf:") ? `ảnh/video chuyển tiếp …${String(l).slice(-6)}` : String(l).replace(/^https?:\/\//, "");
+
+// ---------------- chuyển tiếp (forward) ----------------
+// Mỗi tin chuyển tiếp là 1 update riêng. Mã định danh 1 mục: link gốc (nếu có) hoặc "tgf:<file_unique_id>".
+const fileRef = (f) => (f.l ? f.l : `tgf:${f.u}`);
+// Khóa "đã tải": link -> c/<id>/<msg> | u/<tên>/<msg>; file -> f/<file_unique_id>
+function refKey(ref) {
+  ref = String(ref || "");
+  if (ref.startsWith("tgf:")) { const u = ref.slice(4); return FUID_RE.test(u) ? `f/${u}` : ""; }
+  return linkKey(ref);
+}
+const fwdCost = (n) => (n > 0 ? Math.ceil(n / FWD_PER_UNIT) : 0);
+const isForwarded = (m) => !!(m && (m.forward_origin || m.forward_from || m.forward_from_chat || m.forward_sender_name || m.forward_date));
+
+const EXT_BY_MIME = {
+  "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/heic": "heic", "image/heif": "heic",
+  "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-matroska": "mkv", "video/x-msvideo": "avi", "video/mpeg": "mpg",
+};
+// Lấy ảnh/video trong 1 tin. Trả {f,u,s,k,e} | {skip:true} (có file nhưng không phải ảnh/video) | null (không có file).
+function extractMedia(m) {
+  if (!m || typeof m !== "object") return null;
+  let o = null, k = "", ext = "";
+  if (Array.isArray(m.photo) && m.photo.length) {
+    const area = (x) => (x && x.width ? x.width : 0) * (x && x.height ? x.height : 0);
+    o = m.photo.slice().sort((a, b) => ((a.file_size || 0) - (b.file_size || 0)) || (area(a) - area(b))).pop();
+    k = "photo"; ext = "jpg";
+  } else if (m.video) { o = m.video; k = "video"; }
+  else if (m.animation) { o = m.animation; k = "anim"; }
+  else if (m.video_note) { o = m.video_note; k = "video"; ext = "mp4"; }
+  else if (m.document) {
+    const mt = String(m.document.mime_type || "").toLowerCase();
+    if (!/^(image|video)\//.test(mt)) return { skip: true };
+    o = m.document; k = "doc";
+  } else if (m.audio || m.voice || m.sticker) return { skip: true };
+  if (!o) return null;
+  const f = String(o.file_id || ""), u = String(o.file_unique_id || "");
+  if (!FID_RE.test(f) || !FUID_RE.test(u)) return { skip: true };
+  if (!ext) {
+    const fe = /\.([A-Za-z0-9]{1,5})$/.exec(String(o.file_name || ""));
+    const mt = String(o.mime_type || "").toLowerCase();
+    ext = fe ? fe[1].toLowerCase() : (EXT_BY_MIME[mt] || (/^image\//.test(mt) ? "jpg" : "mp4"));
+  }
+  if (!/^[a-z0-9]{1,5}$/.test(ext)) ext = k === "photo" ? "jpg" : "mp4";
+  const s = Number.isSafeInteger(o.file_size) && o.file_size > 0 ? o.file_size : 0;
+  return { f, u, s, k, e: ext };
+}
+// Nguồn của tin chuyển tiếp: kênh -> có link gốc (tải bằng tdl, đủ dung lượng); nhóm/người/ẩn -> không có link (tải qua Bot API).
+function fwdSource(m) {
+  if (!isForwarded(m)) return { key: "self", link: "" };
+  const o = m.forward_origin || null;
+  let chat = null, mid = 0;
+  if (o && o.type === "channel" && o.chat) { chat = o.chat; mid = o.message_id; }
+  else if (!o && m.forward_from_chat && m.forward_from_chat.type === "channel") { chat = m.forward_from_chat; mid = m.forward_from_message_id; }
+  if (chat && Number.isInteger(mid) && mid > 0) {
+    let link = "";
+    const un = String(chat.username || "");
+    const id = String(chat.id ?? "");
+    if (/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(un)) link = `https://t.me/${un}/${mid}`;
+    else if (/^-100\d{5,20}$/.test(id)) link = `https://t.me/c/${id.slice(4)}/${mid}`;
+    if (!linkKey(link)) link = "";
+    return { key: `ch:${id || un}`, link };
+  }
+  // nhóm: Bot API không cho biết nhóm gốc / số tin, nên mọi tin từ nhóm/người/ẩn danh coi là cùng 1 nguồn
+  return { key: "grp", link: "" };
+}
+// Tin chỉ có abNN (không link, không chữ khác) -> dùng làm đích cho đợt chuyển tiếp đang gom.
+function onlyTarget(text) {
+  const toks = String(text || "").split(/[\s,;]+/).filter(Boolean);
+  return toks.length > 0 && toks.length <= 3 && toks.every((t) => /^ab\d+$/i.test(t));
+}
 
 // ---------------- routes ----------------
 async function jobState(url, env) {
@@ -296,6 +383,9 @@ async function jobReport(req, env) {
   const now = Date.now();
   const keys = new Set();
   for (const it of items) {
+    // media chuyển tiếp: ghi nhớ theo file_unique_id (lần sau chuyển tiếp lại cùng ảnh -> hỏi như link đã tải)
+    const fu = it && typeof it.fu === "string" && FUID_RE.test(it.fu) ? it.fu : "";
+    if (fu) keys.add(`f/${fu}`);
     const key = linkKey(it && it.link);
     if (!key) continue;
     keys.add(key);
@@ -387,6 +477,130 @@ async function webhook(req, env, ctx) {
     await say(env, `⚠️ Lỗi: ${errMsg(env, e)}`, chatId).catch(() => {});
   }));
   return new Response("ok");
+}
+
+// ---------------- gom tin chuyển tiếp ----------------
+// Mỗi chat có 1 Durable Object (FWD) giữ các mục của đợt đang gom. DO chạy tuần tự (không đua ghi như KV),
+// đặt alarm = min(tin cuối + 4 giây, tin đầu + 25 giây). Alarm xóa đợt TRƯỚC rồi mới xử lý => không bao giờ xử lý 2 lần.
+async function collectForward(env, msg, chatId, media, targetN = 0) {
+  if (!env.FWD || typeof env.FWD.idFromName !== "function") {
+    return say(env, "⚠️ Tính năng nhận ảnh/video chuyển tiếp chưa được bật trên Worker (thiếu Durable Object FWD). Tạm thời hãy gửi link tin.", chatId);
+  }
+  const mid = Number(msg.message_id);
+  if (!Number.isSafeInteger(mid) || mid <= 0) return;
+  let item;
+  if (targetN) item = { t: "a", m: mid, a: targetN };
+  else if (!media || media.skip) item = { t: "x", m: mid };
+  else {
+    const src = fwdSource(msg);
+    item = { t: "m", m: mid, f: media.f, u: media.u, s: media.s, k: media.k, e: media.e, src: src.key, l: src.link };
+    const g = String(msg.media_group_id || "");
+    if (/^[0-9A-Za-z_-]{1,40}$/.test(g)) item.g = g;
+    // ảnh/video gửi thẳng (không chuyển tiếp): chú thích là của Đại Ca -> nhận abNN trong đó
+    if (!isForwarded(msg) && msg.caption) { const t = parseTarget(msg.caption); if (t.n) item.a = t.n; }
+  }
+  const stub = env.FWD.get(env.FWD.idFromName(`chat:${chatId}`));
+  const r = await stub.fetch("https://fwd/add", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat: String(chatId), item }) });
+  if (!r.ok) throw new Error(`không lưu được tin chuyển tiếp (HTTP ${r.status})`);
+}
+
+export class FwdBatch {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch(req) {
+    let b;
+    try { b = await req.json(); } catch { return new Response("bad", { status: 400 }); }
+    const it = b && b.item;
+    const chat = String((b && b.chat) || "");
+    if (!/^-?\d{1,20}$/.test(chat) || !it || !["m", "a", "x"].includes(it.t) || !Number.isSafeInteger(it.m)) return new Response("bad", { status: 400 });
+    const st = this.state.storage;
+    const now = Date.now();
+    let first = await st.get("first");
+    if (!first) { first = now; await st.put("first", first); }
+    await st.put("chat", chat);
+    const n = (await st.get("n")) || 0;
+    if (n >= FWD_MAX_STORE) await st.put("over", ((await st.get("over")) || 0) + 1);
+    else {
+      const key = `i:${String(it.m).padStart(12, "0")}`;           // cùng message_id gửi lặp -> ghi đè, không nhân đôi
+      if (!(await st.get(key))) await st.put("n", n + 1);
+      await st.put(key, it);
+    }
+    await st.setAlarm(Math.min(now + FWD_QUIET_MS, first + FWD_MAX_WAIT_MS));
+    return new Response("ok");
+  }
+  async alarm() {
+    const st = this.state.storage;
+    const items = [...(await st.list({ prefix: "i:" })).values()];
+    const chat = await st.get("chat");
+    const over = (await st.get("over")) || 0;
+    await st.deleteAll(); // nhận đợt này trước khi làm gì khác: lỗi giữa chừng cũng không xử lý lại
+    if (!chat || !items.length) return;
+    try { await flushForward(this.env, chat, items, over); }
+    catch (e) {
+      console.error("flushForward", errMsg(this.env, e));
+      await say(this.env, `⚠️ Lỗi khi xử lý ảnh/video chuyển tiếp: ${errMsg(this.env, e)}\nKhông có gì được tải. Hãy chuyển tiếp lại.`, chat).catch(() => {});
+    }
+  }
+}
+
+// Xử lý 1 đợt đã gom: chọn đích (abNN), loại mục không tải được, tách theo nguồn, rồi đi chung đường với link (hỏi trùng / xếp hàng).
+async function flushForward(env, chatId, raw, over = 0) {
+  const reply = (t) => say(env, t, chatId);
+  const items = raw.filter((i) => i && Number.isSafeInteger(i.m)).sort((a, b) => a.m - b.m);
+  const media = items.filter((i) => i.t === "m" && FID_RE.test(String(i.f)) && FUID_RE.test(String(i.u)));
+  const other = items.filter((i) => i.t === "x").length;
+  const ns = new Set(items.filter((i) => (i.t === "a" || i.t === "m") && Number.isInteger(i.a) && i.a >= 1 && i.a <= 99999).map((i) => i.a));
+  if (ns.size > 1) return reply(`❌ Đợt chuyển tiếp có nhiều vị trí khác nhau (${[...ns].map((n) => "ab" + n).join(", ")}). Chỉ dùng một abNN. Chưa tải gì – hãy chuyển tiếp lại.`);
+  const n = ns.size ? [...ns][0] : 0;
+  if (!media.length) {
+    if (n) return reply(`📌 Đã nhận ab${n} nhưng không thấy ảnh/video chuyển tiếp nào trong vài giây.\nGửi abNN ngay trước hoặc ngay sau khi chuyển tiếp (hoặc ghi vào ô bình luận lúc chuyển tiếp), hoặc ghi cạnh link.`);
+    return reply("ℹ️ Không có ảnh/video nào để tải trong (các) tin vừa gửi/chuyển tiếp. Bot chỉ tải ảnh/video, không lưu văn bản, PDF hay sticker. Muốn tải theo link thì gửi link t.me.");
+  }
+  const miss = configured(env);
+  if (miss.length) return reply(`⚠️ Chưa cấu hình xong: thiếu ${miss.join(", ")}`);
+  const notes = [];
+  if (other) notes.push(`ℹ️ Bỏ qua ${other} tin không phải ảnh/video.`);
+  const maxPer = parseInt(env.MAX_PER_MSG || "60", 10);
+  let list = media;
+  if (list.length > maxPer || over) {
+    notes.push(`⚠️ Một lượt nhận tối đa ${maxPer} ảnh/video: bỏ ${list.length - Math.min(list.length, maxPer) + over} mục cuối. Chuyển tiếp phần còn lại thành đợt sau.`);
+    list = list.slice(0, maxPer);
+  }
+  const big = list.filter((i) => !i.l && i.s > BOTAPI_MAX);
+  if (big.length) {
+    notes.push(`⚠️ Bỏ ${big.length} file lớn hơn 20 MB: nhóm không cho bot biết tin gốc nên chỉ tải được qua Bot API (tối đa 20 MB/file). Với file đó hãy nhấn giữ tin trong nhóm → Sao chép liên kết rồi gửi link cho bot.`);
+    list = list.filter((i) => !big.includes(i));
+  }
+  if (!list.length) return reply(notes.join("\n"));
+  // tách theo nguồn: mỗi kênh một lượt; mọi tin từ nhóm (không rõ nhóm gốc) là một nguồn; ảnh gửi thẳng là một nguồn
+  const groups = new Map();
+  for (const i of list) { if (!groups.has(i.src)) groups.set(i.src, []); groups.get(i.src).push(i); }
+  if (groups.size > 1) notes.push(`ℹ️ Ảnh/video đến từ ${groups.size} nguồn khác nhau → tách thành ${groups.size} lượt tải (mỗi nguồn 1 album).`);
+  let first = true;
+  for (const its of groups.values()) {
+    const files = its.map((i, k) => ({ f: i.f, u: i.u, s: i.s || 0, n: `fwd_${String(k + 1).padStart(3, "0")}_${i.u}.${i.e || "jpg"}`, l: i.l || "" }))
+      .filter((f) => FNAME_RE.test(f.n));
+    await planForward(env, chatId, files, n, first ? notes.join("\n") : "");
+    first = false;
+  }
+}
+
+async function planForward(env, chatId, files, n, note) {
+  const target = n ? `album/${n}` : "";
+  const busy = await inflightMap(env);
+  const busyF = files.filter((f) => busy.has(refKey(fileRef(f))));
+  if (busyF.length) {
+    files = files.filter((f) => !busy.has(refKey(fileRef(f))));
+    const jobs = [...new Set(busyF.map((f) => busy.get(refKey(fileRef(f)))))].join(", ");
+    if (!files.length) return say(env, `⏳ ${busyF.length === 1 ? "Ảnh/video này" : `Cả ${busyF.length} ảnh/video này`} đang trong hàng chờ/đang tải (job ${jobs}).`, chatId);
+    note = (note ? note + "\n" : "") + `⏳ Bỏ qua ${busyF.length} mục đang trong hàng chờ/đang tải (job ${jobs}).`;
+  }
+  const refs = files.map(fileRef);
+  if (!target) {
+    const dups = await findDups(env, refs);
+    if (dups.length) return askChoice(env, chatId, { links: refs, dups, account: "auto", note, files, expand: false });
+  } else note = (note ? note + "\n" : "") + `📌 Theo ab${n}: tải tất cả vào album ${n}.`;
+  const r = await enqueue(env, { chatId, links: [], files, account: "auto", group: files.length > 1 || !!target, folder: target || undefined, note, expand: false });
+  if (!r.ok) return say(env, r.text, chatId);
 }
 
 // ---------------- hủy ----------------
@@ -543,7 +757,8 @@ async function onActCallback(env, cb, chatId, { pid, code }, answer) {
   else { folder = `album/${parseInt(code.slice(1), 10)}`; note = `🔁 Tải ${links.length} link vào album ${code.slice(1)} (file trùng tên tự thêm _2).`; }
   if (!links.length) { await answer("Không còn link nào để tải."); await editStatus(env, chatId, msgId, "⏭ Không còn link nào để tải."); return; }
   await answer("Đang xếp hàng…");
-  const r = await enqueue(env, { chatId, links, account: p.account, group, folder, jobId: `j${pid}`, reuseMsgId: msgId, note });
+  const sel = splitRefs(p, links);
+  const r = await enqueue(env, { chatId, links: sel.links, files: sel.files, account: p.account, group, folder, jobId: `j${pid}`, reuseMsgId: msgId, note, expand: sel.files.length ? false : p.expand !== false });
   if (!r.ok) await editStatus(env, chatId, msgId, r.text);
 }
 
@@ -574,14 +789,32 @@ async function onDupCallback(env, cb, chatId, { yes, pid }, answer) {
   const note = yes
     ? `🔁 Tải mới ${links.length} link vào album mới.`
     : `⏭ Bỏ qua ${p.links.length - links.length} link đã tải, tải ${links.length} link còn lại.`;
-  const r = await enqueue(env, { chatId, links, account: p.account, group, jobId: `j${pid}`, reuseMsgId: msgId, note });
+  const sel = splitRefs(p, links);
+  const r = await enqueue(env, { chatId, links: sel.links, files: sel.files, account: p.account, group, jobId: `j${pid}`, reuseMsgId: msgId, note, expand: p.expand !== false });
   if (!r.ok) await editStatus(env, chatId, msgId, r.text);
+}
+// Yêu cầu chờ của đợt chuyển tiếp: các mục chọn -> danh sách file (không có link rời).
+function splitRefs(p, refs) {
+  if (!Array.isArray(p.files) || !p.files.length) return { links: refs, files: [] };
+  const want = new Set(refs);
+  return { links: [], files: p.files.filter((f) => want.has(fileRef(f))) };
 }
 
 // ---------------- lệnh ----------------
 async function handle(env, msg, chatId) {
+  // Ảnh/video (chuyển tiếp hoặc gửi thẳng) -> gom vào đợt chuyển tiếp. Chú thích của tin chuyển tiếp là nội dung gốc: bỏ qua.
+  const media = extractMedia(msg);
+  const fwd = isForwarded(msg);
+  const body = String(msg.text || "").trim();
+  if (media || (fwd && !planLinksSafe(body).length)) return collectForward(env, msg, chatId, media);
   const text = String(msg.text || msg.caption || "").trim();
   if (!text) return;
+  // Tin chỉ có abNN (không link): đích cho đợt chuyển tiếp ngay trước/sau đó
+  if (!planLinksSafe(text).length && onlyTarget(text)) {
+    const t = parseTarget(text);
+    if (t.error) return say(env, `❌ ${t.error}`, chatId);
+    return collectForward(env, msg, chatId, null, t.n);
+  }
   const reply = (t) => say(env, t, chatId);
   const miss = configured(env);
   const [cmdRaw] = text.split(/\s+/);
@@ -613,7 +846,7 @@ async function handle(env, msg, chatId) {
     }
     case "status": return status(env, chatId);
     case "cancel": return cancelAll(env, chatId);
-    case "main": case "sub": case "force": case "": break;
+    case "main": case "sub": case "force": case "one": case "": break;
     default: return reply("Lệnh không rõ. Gõ /help.");
   }
 
@@ -636,32 +869,43 @@ async function handle(env, msg, chatId) {
   let note = "";
   if (cmd !== "force") {
     const busy = await inflightMap(env);
-    const busyLinks = links.filter((l) => busy.has(linkKey(l)));
+    const busyLinks = links.filter((l) => busy.has(refKey(l)));
     if (busyLinks.length) {
-      links = links.filter((l) => !busy.has(linkKey(l)));
-      const jobs = [...new Set(busyLinks.map((l) => busy.get(linkKey(l))))].join(", ");
+      links = links.filter((l) => !busy.has(refKey(l)));
+      const jobs = [...new Set(busyLinks.map((l) => busy.get(refKey(l))))].join(", ");
       if (!links.length) return reply(`⏳ ${busyLinks.length === 1 ? "Link này" : `Cả ${busyLinks.length} link này`} đang trong hàng chờ/đang tải (job ${jobs}). Chờ job xong rồi gửi lại nếu cần.`);
       note = `⏳ Bỏ qua ${busyLinks.length} link đang trong hàng chờ/đang tải (job ${jobs}).`;
     }
     if (!target) {
-      const recs = await Promise.all(links.map(async (l) => [l, await getJSON(env, doneKey(linkKey(l)), null)]));
-      const dups = recs.filter(([, r]) => r).map(([l, r]) => ({ link: l, rec: r }));
-      if (dups.length) return askChoice(env, chatId, { links, dups, account, note });
+      const dups = await findDups(env, links);
+      if (dups.length) return askChoice(env, chatId, { links, dups, account, note, expand: cmd !== "one" });
     }
   }
   if (target) note = (note ? note + "\n" : "") + `📌 Theo ab${tgt.n}: tải tất cả vào album ${tgt.n}.`;
-  const r = await enqueue(env, { chatId, links, account, group: plan.group || !!target, folder: target || undefined, note });
+  const expand = cmd !== "one";
+  if (!expand) note = (note ? note + "\n" : "") + "1️⃣ /one: chỉ tải đúng tin trong link, không lấy cả album.";
+  const r = await enqueue(env, { chatId, links, account, group: plan.group || !!target, folder: target || undefined, note, expand });
   if (!r.ok) return reply(r.text);
 }
+const planLinksSafe = (t) => { try { return planLinks(String(t || "")).links; } catch { return ["x"]; } };
 
 // Hỏi nơi lưu khi có link đã tải: mỗi lựa chọn một dòng, hết hạn sau 24 giờ.
-async function askChoice(env, chatId, { links, dups, account, note }) {
+async function findDups(env, refs) {
+  const recs = await Promise.all(refs.map(async (l) => [l, refKey(l) ? await getJSON(env, doneKey(refKey(l)), null) : null]));
+  return recs.filter(([, r]) => r).map(([l, r]) => ({ link: l, rec: r }));
+}
+
+async function askChoice(env, chatId, { links, dups, account, note, files, expand }) {
   const pid = newPid();
   const ch = buildChoice(links, dups);
-  const kb = { inline_keyboard: ch.rows.map(([label, code]) => [{ text: label, callback_data: `p:${pid}:${code}` }]) };
-  let text = ch.text;
+  const isF = Array.isArray(files) && files.length > 0;
+  const word = (t) => (isF ? t.replace(/\blink\b/g, "ảnh/video") : t); // đợt chuyển tiếp: nói "ảnh/video" thay cho "link"
+  const kb = { inline_keyboard: ch.rows.map(([label, code]) => [{ text: word(label), callback_data: `p:${pid}:${code}` }]) };
+  let text = word(ch.text);
   if (note) text += `\n${note}`;
   const entry = { v: 2, chat_id: chatId, links, dups: dups.map((x) => x.link), codes: ch.codes, account, msg_id: "", created: Date.now() };
+  if (Array.isArray(files) && files.length) entry.files = files;
+  if (expand === false) entry.expand = false;
   await putJSON(env, `pending:${pid}`, entry, { expirationTtl: PENDING_TTL }); // lưu trước khi gửi để nút bấm được ngay
   const r = await tg(env, "sendMessage", { chat_id: String(chatId), text: text.slice(0, 4000), reply_markup: kb, disable_web_page_preview: true });
   const j = await r.json().catch(() => ({}));
@@ -675,31 +919,37 @@ async function askChoice(env, chatId, { links, dups, account, note }) {
 async function inflightMap(env) {
   const m = new Map();
   const q = await getJSON(env, "queue", []);
-  for (const j of q) for (const l of j.links || []) m.set(linkKey(l), j.job_id);
+  for (const j of q) for (const l of jobRefs(j)) m.set(refKey(l), j.job_id);
   const act = await getJSON(env, "active", null);
   if (act && act.job_id && Array.isArray(act.links)) {
     let live = Date.now() - act.at < LOCK_GRACE_MS;
     if (!live && !configured(env).length) {
       try { live = (await activeRuns(env)).some((x) => (x.display_title || "").includes(act.job_id)); } catch { live = false; }
     }
-    if (live) for (const l of act.links) m.set(linkKey(l), act.job_id);
+    if (live) for (const l of act.links) m.set(refKey(l), act.job_id);
   }
   m.delete("");
   return m;
 }
 
 // Xếp 1 job vào hàng chờ (giới hạn ngày, thư mục /cd một lần, tin trạng thái có nút Hủy) rồi chạy nếu rảnh.
-async function enqueue(env, { chatId, links, account, group, folder, jobId, reuseMsgId, note }) {
+// Hạn mức ngày: mỗi link = 1 lượt (link trỏ vào album, bot tự lấy cả album, vẫn chỉ 1 lượt);
+// media chuyển tiếp: mỗi 10 file = 1 lượt (làm tròn lên), tương đương 1 album.
+async function enqueue(env, { chatId, links, files = [], account, group, folder, jobId, reuseMsgId, note, expand = true }) {
   const id = jobId || newJobId();
+  links = Array.isArray(links) ? links : [];
+  files = Array.isArray(files) ? files : [];
+  if (!links.length && !files.length) return { ok: false, text: "⏭ Không còn gì để tải." };
   const q = await getJSON(env, "queue", []);
   const act = await getJSON(env, "active", null);
   if (q.some((j) => j.job_id === id) || (act && act.job_id === id)) return { ok: false, text: "Yêu cầu này đã được xếp hàng rồi." };
+  const cost = links.length + fwdCost(files.length);
   const dk = `count:${today()}`;
   const used = parseInt((await env.STATE.get(dk)) || "0", 10);
-  if (used + links.length > limit(env)) {
-    return { ok: false, text: `🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${links.length}.` };
+  if (used + cost > limit(env)) {
+    return { ok: false, text: `🚫 Vượt giới hạn ngày: đã dùng ${used}/${limit(env)}, yêu cầu thêm ${cost}${files.length ? ` (${files.length} ảnh/video chuyển tiếp = ${fwdCost(files.length)} lượt)` : ""}. Thử lại ngày mai (tính theo giờ UTC+7).` };
   }
-  await env.STATE.put(dk, String(used + links.length), { expirationTtl: 3 * 86400 });
+  await env.STATE.put(dk, String(used + cost), { expirationTtl: 3 * 86400 });
 
   // folder !== undefined: nơi lưu do người dùng chọn rõ (abNN / nút) -> thắng /cd; "" = tự chia (album mới / đơn lẻ).
   let dest = (await env.STATE.get("dest")) || "";
@@ -709,9 +959,12 @@ async function enqueue(env, { chatId, links, account, group, folder, jobId, reus
     dest = folder;
   }
   const job = { job_id: id, links, account, folder: dest, group: !!group, chat_id: chatId, msg_id: "", created: Date.now(), attempts: 0 };
+  if (files.length) job.files = files;
+  if (expand === false) job.expand = false;
   q.push(job);
   const where = dest ? `${root(env)}/${dest}` : (job.group ? `${root(env)}/album/<số mới>` : `${root(env)} (tự chia: đơn lẻ / album)`);
-  const head = `📥 Đã xếp hàng ${links.length} link (job ${job.job_id}, tài khoản ${account})\n📁 ${where}` +
+  const what = [links.length ? `${links.length} link` : "", files.length ? `${files.length} ảnh/video chuyển tiếp` : ""].filter(Boolean).join(" + ");
+  const head = `📥 Đã xếp hàng ${what} (job ${job.job_id}, tài khoản ${account})\n📁 ${where}` +
     (note ? `\n${note}` : "") +
     (q.length > 1 ? `\n⏳ Đứng thứ ${q.length} trong hàng chờ.` : "\n⏳ Đang chờ khởi động…");
   if (reuseMsgId) { job.msg_id = reuseMsgId; await editStatus(env, chatId, reuseMsgId, head, job.job_id); }
@@ -720,6 +973,10 @@ async function enqueue(env, { chatId, links, account, group, folder, jobId, reus
   await pump(env);
   return { ok: true };
 }
+
+const jobRefs = (j) => [...(j.links || []), ...((j.files || []).map(fileRef))];
+const jobSize = (j) => (j.links || []).length + (j.files || []).length;
+const slimFile = (f) => ({ f: f.f, u: f.u, s: f.s || 0, n: f.n, l: f.l || "" });
 
 async function modeText(env) {
   const d = await env.STATE.get("dest");
@@ -767,17 +1024,19 @@ async function pump(env) {
     body: JSON.stringify({
       ref: "main",
       inputs: {
-        mode: "download", links: JSON.stringify(job.links), account: job.account,
+        mode: "download", links: JSON.stringify(job.links || []), account: job.account,
         folder: job.folder || "", chat_id: String(job.chat_id || firstOwner(env)), job_id: job.job_id,
         msg_id: String(job.msg_id || ""), group: job.group ? "true" : "false",
+        files: JSON.stringify((job.files || []).map(slimFile)), expand: job.expand === false ? "false" : "true",
       },
     }),
   });
   if (r.status === 204) {
     q.shift();
     await putJSON(env, "queue", q);
-    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: job.links.length, links: job.links, chat_id: job.chat_id, msg_id: job.msg_id });
-    await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n🔗 ${job.links.length} link`, job.job_id);
+    await putJSON(env, "active", { job_id: job.job_id, at: Date.now(), n: jobSize(job), links: jobRefs(job), chat_id: job.chat_id, msg_id: job.msg_id });
+    const what = [(job.links || []).length ? `🔗 ${job.links.length} link` : "", (job.files || []).length ? `📨 ${job.files.length} ảnh/video chuyển tiếp` : ""].filter(Boolean).join(" · ");
+    await editStatus(env, job.chat_id, job.msg_id, `🚀 Job ${job.job_id}: đang khởi động máy chạy… (khoảng 30–60 giây)\n${what}`, job.job_id);
     return;
   }
   job.attempts = (job.attempts || 0) + 1;
@@ -803,7 +1062,7 @@ async function status(env, chatId) {
   return say(env, [
     await modeText(env),
     `📊 Hôm nay: ${used}/${limit(env)} link`,
-    `⏳ Hàng chờ: ${q.length} job${q.length ? " (" + q.map((j) => `${j.job_id}:${j.links.length}`).join(", ") + ")" : ""}`,
+    `⏳ Hàng chờ: ${q.length} job${q.length ? " (" + q.map((j) => `${j.job_id}:${jobSize(j)}`).join(", ") + ")" : ""}`,
     `🏃 Đang chạy:\n${runs}`,
     miss.length ? `⚠️ Thiếu secret: ${miss.join(", ")}` : "",
   ].filter(Boolean).join("\n"), chatId);
@@ -831,4 +1090,4 @@ async function cancelAll(env, chatId) {
   return say(env, `⏹ Đã xóa ${q.length} job trong hàng chờ, gửi lệnh hủy ${n} lượt đang chạy.${err ? " (lỗi: " + err + ")" : ""}\nLưu ý: số lượt hôm nay không được hoàn lại.`, chatId);
 }
 
-export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice };
+export { redact, extractLinks, planLinks, resolvePath, cleanPath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData, buildChoice, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, flushForward };

@@ -1,4 +1,4 @@
-import worker, { redact, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
+import worker, { FwdBatch, extractMedia, fwdSource, refKey, fileRef, fwdCost, onlyTarget, redact, extractLinks, planLinks, resolvePath, parseOwnerIds, isOwner, firstOwner, parseCancelData, jobSig, linkKey, prettyFolder, parseDupData, parseTarget, parseActData } from "./src/index.js";
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -64,6 +64,26 @@ globalThis.fetch = async (url, init = {}) => {
   return new Response("{}", { status: 404 });
 };
 const env = { TG_BOT_TOKEN: "123:ABC", OWNER_ID: "111, 222", GH_PAT: "x", GH_REPO: "HughBohl/tg-dl", GH_WORKFLOW: "download.yml", DAILY_LIMIT: "30", STATE: new KV() };
+// Durable Object giả: storage trong bộ nhớ + chạy tuần tự từng yêu cầu (giống "input gate" của DO thật). Alarm bắn bằng tay.
+class MemStorage {
+  m = new Map(); alarm = null;
+  async get(k) { return this.m.has(k) ? structuredClone(this.m.get(k)) : undefined; }
+  async put(k, v) { this.m.set(k, structuredClone(v)); }
+  async list({ prefix }) { return new Map([...this.m].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1))); }
+  async deleteAll() { this.m.clear(); }
+  async setAlarm(t) { this.alarm = t; }
+}
+const doInst = new Map();
+env.FWD = {
+  idFromName: (n) => n,
+  get: (id) => {
+    if (!doInst.has(id)) doInst.set(id, { o: new FwdBatch({ storage: new MemStorage() }, env), chain: Promise.resolve() });
+    const x = doInst.get(id);
+    return { fetch: (u, init) => (x.chain = x.chain.then(() => x.o.fetch(new Request(u, init)))) };
+  },
+};
+const fireAlarms = async () => { for (const { o } of doInst.values()) if (o.state.storage.alarm) { o.state.storage.alarm = null; await o.alarm(); } };
+const doItems = (chat) => { const x = doInst.get(`chat:${chat}`); return x ? [...x.o.state.storage.m.keys()].filter((k) => k.startsWith("i:")).length : 0; };
 const pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
 const secret = (await import("node:crypto")).createHmac("sha256", env.TG_BOT_TOKEN).update("tg-dl-webhook-v1").digest("hex").slice(0, 48);
@@ -73,7 +93,8 @@ const post = async (obj, sec = secret) => {
   await Promise.all(pending.splice(0));
   return r;
 };
-const msg = (from, text, chat = from) => ({ message: { from: { id: from }, chat: { id: chat, type: "private" }, text } });
+let mid = 1000;
+const msg = (from, text, chat = from) => ({ message: { message_id: mid++, from: { id: from }, chat: { id: chat, type: "private" }, text } });
 const clear = () => { calls.length = 0; };
 const sent = () => calls.filter((c) => c.u.endsWith("/sendMessage"));
 
@@ -359,7 +380,8 @@ for (const bad of [`${L(1)} ab0`, `${L(1)} ab100000`, `${L(1)} ab1 ab2`]) {
   assert.equal(dispatches().length + (await queueNow()).length, 0, bad); assert.match(sent()[0].body.text, /^❌/); 
 }
 // abNN không có link -> hướng dẫn
-await fresh(); await post(msg(111, "ab42")); assert.match(sent()[0].body.text, /Không thấy link/);
+await fresh(); await post(msg(111, "ab42")); assert.equal(sent().length, 0); await fireAlarms();
+assert.match(sent()[0].body.text, /Đã nhận ab42 nhưng không thấy ảnh\/video chuyển tiếp/);
 // abNN vẫn tôn trọng giới hạn ngày và hàng chờ (một job một lúc)
 await fresh(); await env.STATE.put(`count:${new Date(Date.now()+7*3600e3).toISOString().slice(0,10)}`, "29");
 await post(msg(111, `${L(1)} ${L(2)} ab3`)); assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày/);
@@ -419,6 +441,187 @@ assert.equal(dispatches().length, 1); assert.equal(dispatches()[0].body.inputs.p
   clear(); await worker.fetch(new Request("https://w.example/setup"), env, ctx);
   assert.ok(calls.some((c) => c.u.endsWith("/setWebhook")));
   globalThis.fetch = realFetch;
+}
+
+// ================= chuyển tiếp (forward) + album =================
+{
+  // ---- hàm thuần ----
+  const FID = (i) => `AgACAgUAAxkBAAI${String(i).padStart(6, "0")}_fileid_xxxx`;
+  const FU = (i) => `AQAD${String(i).padStart(5, "0")}x`;
+  const photo = (i, size = 50000) => [{ file_id: FID(i) + "s", file_unique_id: FU(i) + "s", file_size: 900, width: 90, height: 90 }, { file_id: FID(i), file_unique_id: FU(i), file_size: size, width: 1280, height: 960 }];
+  let m = extractMedia({ photo: photo(1) });
+  assert.deepEqual(m, { f: FID(1), u: FU(1), s: 50000, k: "photo", e: "jpg" }, "chọn ảnh lớn nhất");
+  assert.deepEqual(extractMedia({ document: { file_id: FID(2), file_unique_id: FU(2), mime_type: "application/pdf" } }), { skip: true });
+  assert.equal(extractMedia({ document: { file_id: FID(2), file_unique_id: FU(2), mime_type: "image/png", file_name: "x" } }).e, "png");
+  assert.equal(extractMedia({ video: { file_id: FID(3), file_unique_id: FU(3), mime_type: "video/quicktime", file_name: "clip.MOV" } }).e, "mov");
+  assert.equal(extractMedia({ video: { file_id: FID(3), file_unique_id: FU(3), mime_type: "video/webm" } }).e, "webm");
+  assert.deepEqual(extractMedia({ video: { file_id: "../../x", file_unique_id: FU(3) } }), { skip: true }, "file_id xấu");
+  assert.deepEqual(extractMedia({ sticker: { file_id: FID(4) } }), { skip: true });
+  assert.equal(extractMedia({ text: "hi" }), null);
+  assert.deepEqual(fwdSource({ forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: 77 } }), { key: "ch:-1001234567890", link: "https://t.me/chanA/77" });
+  assert.deepEqual(fwdSource({ forward_origin: { type: "channel", chat: { id: -1001234567890, type: "channel" }, message_id: 77 } }), { key: "ch:-1001234567890", link: "https://t.me/c/1234567890/77" });
+  assert.deepEqual(fwdSource({ forward_origin: { type: "user", sender_user: { id: 5 } } }), { key: "grp", link: "" });
+  assert.deepEqual(fwdSource({ forward_origin: { type: "hidden_user", sender_user_name: "A" } }), { key: "grp", link: "" });
+  assert.deepEqual(fwdSource({ forward_origin: { type: "chat", sender_chat: { id: -1009 } } }), { key: "grp", link: "" });
+  assert.deepEqual(fwdSource({ photo: [] }), { key: "self", link: "" });
+  assert.equal(refKey(`tgf:${FU(9)}`), `f/${FU(9)}`); assert.equal(refKey("tgf:../x"), ""); assert.equal(refKey("https://t.me/c/123456/7"), "c/123456/7");
+  assert.equal(fileRef({ u: FU(9), l: "" }), `tgf:${FU(9)}`); assert.equal(fileRef({ u: FU(9), l: "https://t.me/a_bcd/1" }), "https://t.me/a_bcd/1");
+  assert.deepEqual([1, 10, 11, 20, 21].map(fwdCost), [1, 1, 2, 2, 3]);
+  assert.ok(onlyTarget("ab42") && onlyTarget(" AB7 ") && !onlyTarget("ab42 xin chào") && !onlyTarget("hello"));
+
+  // ---- mô phỏng ----
+  const today_ = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+  const fmsg = (i, extra = {}) => ({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, date: 1, photo: photo(i),
+    forward_origin: { type: "user", sender_user: { id: 5 }, date: 1 }, media_group_id: "13579", caption: "https://t.me/c/999999/1 ab77 (chú thích gốc)", ...extra } });
+  const postPar = async (objs) => {
+    await Promise.all(objs.map((o) => worker.fetch(new Request("https://w.example/webhook", { method: "POST", headers: { "x-telegram-bot-api-secret-token": secret }, body: JSON.stringify({ update_id: uid++, ...o }) }), env, ctx)));
+    await Promise.all(pending.splice(0));
+  };
+  const lastFiles = () => JSON.parse(dispatches().at(-1).body.inputs.files);
+  const fwdFresh = async () => { await fresh(); for (const k of [...env.STATE.m.keys()]) if (k.startsWith("done:f/") || k.startsWith("done:u/chana")) env.STATE.m.delete(k); doInst.clear(); };
+
+  // 1) gom 12 ảnh chuyển tiếp (đến song song) -> chưa tải gì cho tới khi hết khoảng lặng, rồi đúng 1 job album
+  await fwdFresh();
+  await postPar(Array.from({ length: 12 }, (_, k) => fmsg(100 + k)));
+  assert.equal(dispatches().length, 0, "chưa dispatch trước khi gom xong"); assert.equal(sent().length, 0, "không trả lời từng ảnh");
+  assert.equal(doItems(111), 12);
+  const al = doInst.get("chat:111").o.state.storage.alarm;
+  assert.ok(al > Date.now() && al <= Date.now() + 4100, "alarm = tin cuối + 4 giây");
+  await fireAlarms();
+  assert.equal(dispatches().length, 1, "đúng 1 job");
+  let di = dispatches()[0].body.inputs;
+  assert.equal(di.links, "[]"); assert.equal(di.group, "true"); assert.equal(di.folder, ""); assert.equal(di.expand, "false");
+  let files = JSON.parse(di.files);
+  assert.equal(files.length, 12);
+  assert.deepEqual(files[0], { f: FID(100), u: FU(100), s: 50000, n: `fwd_001_${FU(100)}.jpg`, l: "" });
+  assert.ok(!di.links.includes("999999") && di.folder !== "album/77", "chú thích của tin gốc bị bỏ qua");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "2", "12 ảnh = 2 lượt");
+  assert.equal(doItems(111), 0, "đợt đã được xóa");
+  assert.match(sent()[0].body.text, /12 ảnh\/video chuyển tiếp/);
+  // alarm bắn lại (retry) -> không xử lý lần 2
+  clear(); await doInst.get("chat:111").o.alarm(); assert.equal(dispatches().length + sent().length, 0, "không xử lý 2 lần");
+
+  // 2) Telegram gửi lặp cùng update_id / cùng message_id -> không nhân đôi
+  await fwdFresh();
+  const one = fmsg(200, { media_group_id: undefined });
+  const upd = { update_id: uid++, ...one };
+  for (let k = 0; k < 2; k++) await worker.fetch(new Request("https://w.example/webhook", { method: "POST", headers: { "x-telegram-bot-api-secret-token": secret }, body: JSON.stringify(upd) }), env, ctx);
+  await post(one); // cùng message_id, update_id khác
+  await Promise.all(pending.splice(0));
+  assert.equal(doItems(111), 1);
+  await fireAlarms();
+  di = dispatches()[0].body.inputs; assert.equal(JSON.parse(di.files).length, 1); assert.equal(di.group, "false", "1 ảnh -> đơn lẻ");
+  assert.equal(await env.STATE.get(`count:${today_()}`), "1");
+
+  // 3) debounce: tối đa 25 giây kể từ tin đầu
+  await fwdFresh();
+  await post(fmsg(300));
+  const stg = doInst.get("chat:111").o.state.storage;
+  await stg.put("first", Date.now() - 24000); await post(fmsg(301));
+  assert.ok(stg.alarm <= Date.now() - 24000 + 25000 + 50, "không chờ quá 25 giây");
+
+  // 4) abNN gửi trước / sau khi chuyển tiếp; abNN mâu thuẫn -> không tải
+  await fwdFresh();
+  await post(msg(111, "ab42")); await postPar([fmsg(400), fmsg(401)]); await fireAlarms();
+  di = dispatches()[0].body.inputs; assert.equal(di.folder, "album/42"); assert.match(sent()[0].body.text, /Theo ab42/);
+  await fwdFresh();
+  await postPar([fmsg(410), fmsg(411)]); await post(msg(111, "AB43")); await fireAlarms();
+  assert.equal(dispatches()[0].body.inputs.folder, "album/43");
+  await fwdFresh();
+  await post(msg(111, "ab1")); await post(fmsg(420)); await post(msg(111, "ab2")); await fireAlarms();
+  assert.equal(dispatches().length + (await queueNow()).length, 0); assert.match(sent()[0].body.text, /nhiều vị trí khác nhau/);
+  await fwdFresh(); await post(msg(111, "ab0")); assert.match(sent()[0].body.text, /^❌/); assert.equal(doItems(111), 0);
+  // ảnh gửi thẳng (không chuyển tiếp) có chú thích ab5 -> album/5
+  await fwdFresh();
+  await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, photo: photo(430), caption: "ab5" } }); await fireAlarms();
+  assert.equal(dispatches()[0].body.inputs.folder, "album/5");
+
+  // 5) nhiều nguồn: 2 tin từ kênh chanA (có link gốc) + 2 tin từ nhóm -> 2 lượt riêng; kênh dùng link (tdl, không giới hạn 20 MB)
+  await fwdFresh();
+  const ch = (i, id) => fmsg(i, { forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: id, date: 1 } });
+  await postPar([ch(500, 10), ch(501, 11), fmsg(502), fmsg(503, { video: { file_id: FID(503), file_unique_id: FU(503), file_size: 30 * 1024 * 1024, mime_type: "video/mp4" }, photo: undefined })]);
+  await fireAlarms();
+  assert.equal(dispatches().length, 1); const q5 = await queueNow(); assert.equal(q5.length, 1, "lượt thứ 2 xếp hàng");
+  files = lastFiles();
+  assert.deepEqual(files.map((f) => f.l), ["https://t.me/chanA/10", "https://t.me/chanA/11"]);
+  assert.equal(q5[0].files.length, 1, "video 30 MB từ nhóm bị loại (Bot API tối đa 20 MB)");
+  assert.equal(q5[0].group, false, "còn 1 ảnh -> đơn lẻ");
+  const txt5 = sent().map((x) => x.body.text).join("\n");
+  assert.match(txt5, /2 nguồn khác nhau/); assert.match(txt5, /lớn hơn 20 MB/);
+  // video 30 MB từ kênh vẫn nhận (tải bằng link gốc)
+  await fwdFresh();
+  await post(fmsg(510, { forward_origin: { type: "channel", chat: { id: -1001234567890, username: "chanA", type: "channel" }, message_id: 12 }, video: { file_id: FID(510), file_unique_id: FU(510), file_size: 30 * 1024 * 1024, mime_type: "video/mp4" }, photo: undefined }));
+  await fireAlarms(); assert.equal(lastFiles()[0].l, "https://t.me/chanA/12"); assert.equal(lastFiles()[0].n, `fwd_001_${FU(510)}.mp4`);
+
+  // 6) tin chuyển tiếp không có media: chữ không link -> im lặng rồi báo 1 lần; tài liệu PDF -> bỏ qua; chữ có link -> đi đường link
+  await fwdFresh();
+  await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, text: "chào", forward_origin: { type: "user" } } });
+  await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, document: { file_id: FID(600), file_unique_id: FU(600), mime_type: "application/pdf" }, forward_origin: { type: "user" } } });
+  assert.equal(sent().length, 0); await fireAlarms();
+  assert.equal(sent().length, 1); assert.match(sent()[0].body.text, /Không có ảnh\/video nào/); assert.equal(dispatches().length, 0);
+  await fwdFresh();
+  await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, text: `xem ${L(61)}`, forward_origin: { type: "user" } } });
+  assert.equal(JSON.parse(dispatches()[0].body.inputs.links)[0], L(61)); assert.equal(doItems(111), 0);
+  // ảnh lẫn chữ trong 1 đợt: chữ bị bỏ qua, ảnh vẫn tải, có ghi chú
+  await fwdFresh();
+  await post({ message: { message_id: mid++, from: { id: 111 }, chat: { id: 111, type: "private" }, text: "mô tả", forward_origin: { type: "user" } } });
+  await postPar([fmsg(610), fmsg(611)]); await fireAlarms();
+  assert.equal(lastFiles().length, 2); assert.match(sent()[0].body.text, /Bỏ qua 1 tin không phải ảnh\/video/);
+
+  // 7) hạn mức ngày: đã dùng 29, 12 ảnh = 2 lượt -> từ chối; tối đa MAX_PER_MSG mục mỗi đợt
+  await fwdFresh(); await env.STATE.put(`count:${today_()}`, "29");
+  await postPar(Array.from({ length: 12 }, (_, k) => fmsg(700 + k))); await fireAlarms();
+  assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /Vượt giới hạn ngày.*12 ảnh\/video chuyển tiếp = 2 lượt/);
+  await fwdFresh(); env.MAX_PER_MSG = "5";
+  await postPar(Array.from({ length: 7 }, (_, k) => fmsg(720 + k))); await fireAlarms();
+  assert.equal(lastFiles().length, 5); assert.match(sent()[0].body.text, /tối đa 5 ảnh\/video: bỏ 2 mục/);
+  delete env.MAX_PER_MSG;
+
+  // 8) đang trong hàng chờ -> không xếp lại; đã tải (báo cáo theo file_unique_id) -> hỏi album như link
+  await fwdFresh();
+  await postPar([fmsg(800), fmsg(801)]); await fireAlarms(); const jobF = dispatches()[0].body.inputs.job_id;
+  clear(); await postPar([fmsg(800), fmsg(801)]); await fireAlarms();
+  assert.equal(dispatches().length, 0); assert.match(sent()[0].body.text, /đang trong hàng chờ\/đang tải/);
+  const rr = await report({ job_id: jobF, folder: "album/50", kind: "album", items: [{ link: "", fu: FU(800), pairs: [] }, { link: "", fu: FU(801) }, { fu: "../bad" }] });
+  assert.equal(await rr.text(), "ok 2");
+  assert.ok(await env.STATE.get(`done:f/${FU(800)}`));
+  await reset(); await env.STATE.delete("active"); clear(); doInst.clear();
+  await postPar([fmsg(800), fmsg(801), fmsg(802)]); await fireAlarms();
+  assert.equal(dispatches().length, 0);
+  const ask = sent()[0].body; assert.match(ask.text, /2 ảnh\/video đã nằm trong album 50/); assert.match(ask.text, /ảnh\/video chuyển tiếp …/);
+  const kbtn = ask.reply_markup.inline_keyboard.map((r) => r[0].callback_data).find((x) => x.endsWith(":k50"));
+  assert.ok(kbtn, "có nút tải tiếp vào album 50");
+  clear(); await post({ callback_query: { id: "cbf", from: { id: 111 }, data: kbtn, message: { message_id: 4242, chat: { id: 111, type: "private" } } } });
+  di = dispatches()[0].body.inputs; assert.equal(di.folder, "album/50"); assert.equal(di.links, "[]");
+  assert.deepEqual(JSON.parse(di.files).map((f) => f.u), [FU(802)], "chỉ tải ảnh chưa tải");
+  // abNN thắng câu hỏi trùng
+  await reset(); await env.STATE.delete("active"); clear(); doInst.clear();
+  await postPar([fmsg(800), fmsg(801)]); await post(msg(111, "ab50")); await fireAlarms();
+  assert.equal(JSON.parse(dispatches()[0].body.inputs.files).length, 2); assert.equal(dispatches()[0].body.inputs.folder, "album/50");
+
+  // 9) người lạ chuyển tiếp -> im lặng, không lưu gì; thiếu binding FWD -> báo rõ
+  await fwdFresh();
+  await post({ message: { message_id: mid++, from: { id: 999 }, chat: { id: 999, type: "private" }, photo: photo(900), forward_origin: { type: "user" } } });
+  assert.equal(calls.length, 0); assert.equal(doInst.size, 0);
+  const FWD = env.FWD; delete env.FWD;
+  await post(fmsg(901)); assert.match(sent()[0].body.text, /chưa được bật/); env.FWD = FWD;
+
+  // 10) lỗi khi xử lý (GitHub sập) -> báo lỗi tiếng Việt, đợt đã xóa (không lặp)
+  await fwdFresh();
+  await post(fmsg(950));
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => { if (String(u).includes("/runs?")) throw new Error("network down"); return realFetch(u, init); };
+  await fireAlarms();
+  globalThis.fetch = realFetch;
+  assert.equal(doItems(111), 0); assert.equal((await queueNow()).length, 1, "job vẫn nằm trong hàng chờ, cron sẽ chạy lại");
+
+  // 11) /one: không tự lấy cả album; link thường: expand=true
+  await fwdFresh(); await post(msg(111, `/one ${L(70)}`));
+  assert.equal(dispatches()[0].body.inputs.expand, "false"); assert.match(sent()[0].body.text, /\/one/);
+  await fwdFresh(); await post(msg(111, L(71))); assert.equal(dispatches()[0].body.inputs.expand, "true");
+  assert.equal(dispatches()[0].body.inputs.files, "[]");
+  // hạn mức: 1 link album vẫn chỉ 1 lượt
+  assert.equal(await env.STATE.get(`count:${today_()}`), "1");
 }
 
 console.log("tests ok");

@@ -1,13 +1,14 @@
 #!/bin/bash
 # tdl GIẢ để kiểm tra luồng (không dùng Telegram). Chỉ dùng trong selftest.
-# Quy ước theo số tin nhắn của link: 1 -> 1 ảnh | 2 -> album 3 file | 3 -> không có media
+# Quy ước theo số tin nhắn của link: 1 -> 1 ảnh | 2 -> album 3 file (tin 2, 21, 22; không có --group chỉ 1 file) | 3 -> không có media
 # 4 -> tài khoản "sub" bị CHANNEL_PRIVATE, "main" tải được | 5 -> 1 video | 6 -> lỗi lạ
-sess=""; link=""; dir=""
+sess=""; link=""; dir=""; group=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --storage) sess="$(basename "${2#type=file,path=}")"; sess="${sess%%,*}"; shift ;;
     -u) link="$2"; shift ;;
     -d) dir="$2"; shift ;;
+    --group) group=1 ;;
   esac
   shift
 done
@@ -25,7 +26,7 @@ mk() { # mk <tên> <kích thước KB> [id tin nhắn của file, mặc định 
 }
 case "$msg" in
   1) mk "ảnh đẹp.jpg" 4 ;;
-  2) mk a.jpg 4; mk b.mp4 8 21; sleep 2; mk c.jpg 4 22 ;;
+  2) mk a.jpg 4; if (( group )); then mk b.mp4 8 21; sleep 2; mk c.jpg 4 22; fi ;;   # album 2,21,22 (chỉ đủ khi --group)
   3) : ;;
   4) if [[ "$sess" == sess_sub.json ]]; then echo "rpc error: CHANNEL_PRIVATE" >&2; exit 1; fi; mk secret.mp4 8 ;;
   5) mk clip.mp4 8 ;;

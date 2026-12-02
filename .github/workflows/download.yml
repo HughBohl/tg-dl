@@ -53,6 +53,15 @@ on:
         type: choice
         options: [auto, "true", "false"]
         default: auto
+      files:
+        description: "JSON media chuyển tiếp do Worker gom: [{f,u,s,n,l}] (để trống nếu chỉ có link)"
+        type: string
+        default: "[]"
+      expand:
+        description: "true = link trỏ vào 1 tin trong album thì tải cả album (tdl --group, quét ±10 tin); false = chỉ đúng tin đó"
+        type: choice
+        options: [auto, "true", "false"]
+        default: auto
 
 permissions: {}
 
@@ -82,6 +91,8 @@ jobs:
       job_id: ${{ steps.p.outputs.job_id }}
       msg_id: ${{ steps.p.outputs.msg_id }}
       group: ${{ steps.p.outputs.group }}
+      files: ${{ steps.p.outputs.files }}
+      expand: ${{ steps.p.outputs.expand }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,6 +163,8 @@ jobs:
       - run: bash scripts/install_rclone.sh
       - run: bash scripts/sandbox.sh setup "$PWD/bin/tdl"
       - run: bash scripts/sandbox.sh selftest
+      - name: Kiểm tra prepare.sh
+        run: bash test/prepare_test.sh
       - name: E2E giả lập (tdl giả + Drive cục bộ, không Telegram)
         run: bash test/e2e.sh
       - if: always()
@@ -198,6 +211,8 @@ jobs:
           ACCOUNT: ${{ needs.prepare.outputs.account }}
           FOLDER: ${{ needs.prepare.outputs.folder }}
           GROUP: ${{ needs.prepare.outputs.group }}
+          FILES: ${{ needs.prepare.outputs.files }}
+          EXPAND: ${{ needs.prepare.outputs.expand }}
           DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'Tlg' }}
           WORKER_URL: ${{ vars.WORKER_URL || 'https://tg-dl.huyvugc.workers.dev' }}
           DL_DELAY: ${{ vars.DL_DELAY || '3s' }}

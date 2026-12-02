@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Worker GIẢ cho selftest: kiểm tra chữ ký HMAC của /job-report và /job-state như Worker thật, lưu báo cáo ra file."""
+"""Worker GIẢ cho selftest: kiểm tra chữ ký HMAC của /job-report và /job-state như Worker thật, lưu báo cáo ra file.
+Kiêm Bot API GIẢ (getFile + tải file) cho media chuyển tiếp: file_id chứa BIG -> "file is too big", EVIL -> đường dẫn lạ."""
 import hashlib, hmac, json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -17,6 +18,10 @@ class H(BaseHTTPRequestHandler):
         b = body.encode(); self.send_response(code); self.send_header("content-length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path.startswith("/file/bot"):
+            if not u.path.startswith("/file/bot" + TOKEN.decode() + "/"): return self._send(401, "unauthorized")
+            name = u.path.rsplit("/", 1)[-1]
+            return self._send(200, "JPEGDATA-" + name * 50)
         if u.path == "/job-state":
             job = q.get("job", [""])[0]
             if q.get("sig", [""])[0] != sig(("cancel:" + job).encode()): return self._send(403, "forbidden")
@@ -24,6 +29,12 @@ class H(BaseHTTPRequestHandler):
         self._send(404, "nf")
     def do_POST(self):
         n = int(self.headers.get("content-length", "0")); raw = self.rfile.read(n)
+        if urlparse(self.path).path.startswith("/bot"):
+            if urlparse(self.path).path != "/bot" + TOKEN.decode() + "/getFile": return self._send(401, json.dumps({"ok": False, "description": "Unauthorized"}))
+            fid = parse_qs(raw.decode()).get("file_id", [""])[0]
+            if "BIG" in fid: return self._send(400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: file is too big"}))
+            if "EVIL" in fid: return self._send(200, json.dumps({"ok": True, "result": {"file_path": "../../etc/passwd"}}))
+            return self._send(200, json.dumps({"ok": True, "result": {"file_id": fid, "file_path": "photos/file_" + fid[-6:] + ".jpg"}}))
         if urlparse(self.path).path != "/job-report": return self._send(404, "nf")
         job = json.loads(raw)["job_id"]
         if self.headers.get("x-sig", "") != sig(("report:" + job + "\n").encode() + raw): return self._send(403, "forbidden")

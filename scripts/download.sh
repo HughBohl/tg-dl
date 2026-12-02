@@ -49,7 +49,7 @@ render() {
 ${bar} ${overall}%"
   if [[ "$ph" == "download" ]]; then
     out+="
-🔗 Link ${LINK_I}/${LINK_N} · ${FILES_DONE} file đã tải"
+${ITEM_LBL} ${LINK_I}/${LINK_N} · ${FILES_DONE} file đã tải"
     local pcttxt=""
     if (( CUR_PCT > 0 )); then pcttxt=" (${CUR_PCT}%)"; fi
     if [[ -n "$CUR_NAME" ]]; then out+="
@@ -84,13 +84,20 @@ if [[ -n "${CONF_RCLONE:-}" ]]; then printf '%s\n' "$CONF_RCLONE" > "$RC"; chmod
 unset CONF_RCLONE
 
 st_init
-mapfile -t L < <(jq -r '.[]' <<<"$LINKS")
-N=${#L[@]}; LINK_N=$N
+mapfile -t L < <(jq -r '.[]' <<<"${LINKS:-[]}")
+NL=${#L[@]}
+# media chuyển tiếp (đã kiểm tra ở prepare.sh): mỗi mục {f,u,s,n,l}
+FILES="${FILES:-[]}"; jq -e 'type=="array"' >/dev/null 2>&1 <<<"$FILES" || FILES='[]'
+NF="$(jq 'length' <<<"$FILES")"
+N=$((NL + NF)); LINK_N=$N
+EXPAND="${EXPAND:-true}"; [[ "$EXPAND" == false ]] || EXPAND=true
+ITEM_LBL="🔗 Link"; (( NF > 0 )) && ITEM_LBL="📎 Mục"
 push force
 
 case "$ACCOUNT" in sub) ORDER=(sub) ;; main) ORDER=(main) ;; *) ORDER=(sub main) ;; esac
 avail=(); for a in "${ORDER[@]}"; do [[ -n "${HAS[$a]:-}" ]] && avail+=("$a"); done
-(( ${#avail[@]} > 0 )) || fatal "chưa có session Telegram cho tài khoản '${ACCOUNT}' (secret TDL_SESSION_SUB / TDL_SESSION_MAIN). Chưa tải gì."
+# link rời cần session; media chuyển tiếp không có link gốc thì tải qua Bot API, không cần session
+if (( NL > 0 )) && (( ${#avail[@]} == 0 )); then fatal "chưa có session Telegram cho tài khoản '${ACCOUNT}' (secret TDL_SESSION_SUB / TDL_SESSION_MAIN). Chưa tải gì."; fi
 if [[ ! -s "$RC" ]] || ! rclone listremotes --config "$RC" | grep -qx 'gdrive:'; then
   fatal "chưa cấu hình Drive (secret RCLONE_CONF với remote tên 'gdrive'). Chưa tải gì."
 fi
@@ -119,18 +126,11 @@ monitor() { # monitor <thư mục tdl> <log> <chỉ số link> <số file đã c
   done
 }
 
-ok=0; bad=0; declare -A DEAD=(); declare -A IDS=(); declare -A LUP_OK=() LUP_BAD=(); FAILMSG=()
-total_files=0; CANCELED=0
-for ((i=0; i<N; i++)); do
-  link="${L[$i]}"; n=$((i+1))
-  if [[ -f "$TMP/cancelled" ]] || check_cancel; then CANCELED=1; break; fi
-
-  free_kb=$(sudo df --output=avail -k "$WORK" | tail -1)
-  if (( free_kb < 3*1024*1024 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: máy chạy hết dung lượng"); continue; fi
-
-  d="$WORK/l$n"; done_ok=""; reason=""
-  LINK_I=$n; CUR_NAME=""; CUR_PCT=0; PHASE=download; push
-  for a in "${avail[@]}"; do
+# tdl_get <link> <n> <true|false: cả album>: tải bằng tdl trong sandbox vào $d. Đặt done_ok (tài khoản) hoặc reason.
+tdl_get() {
+  local link="$1" n="$2" grp="$3" a log mon rc gflag=()
+  [[ "$grp" == true ]] && gflag=(--group)
+  for a in "${avail[@]+"${avail[@]}"}"; do
     [[ -n "${DEAD[$a]:-}" ]] && continue
     as_u sh -c "umask 077; rm -rf '$d'; mkdir -p '$d'"
     log="$TMP/l${n}_$a.log"; : > "$log"
@@ -139,42 +139,141 @@ for ((i=0; i<N; i++)); do
     as_u timeout --kill-after=30s 45m /opt/tdl/tdl \
       --storage "type=file,path=$WORK/sess_$a.json" -n default \
       --reconnect-timeout 2m -l 1 -t 4 --delay "${DL_DELAY}" \
-      dl -u "$link" --group --restart -d "$d" </dev/null >"$log" 2>&1
+      dl -u "$link" "${gflag[@]+"${gflag[@]}"}" --restart -d "$d" </dev/null >"$log" 2>&1
     rc=$?
     set -e
     kill "$mon" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
     # Mẫu định dạng tiến độ của tdl (đã che tên file) để kiểm tra bộ đọc % khi cần.
-    echo "::group::tdl link ${n} (${a}) rc=${rc}: mẫu log tiến độ"
+    echo "::group::tdl mục ${n} (${a}) rc=${rc}: mẫu log tiến độ"
     tail -c 1500 "$log" | tr '\r' '\n' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -4 \
       | sed -E 's/^.*[[:space:]]([0-9]{1,3}(\.[0-9])?%.*)$/<tên file> \1/' | cut -c1-160 || true
     echo "::endgroup::"
-    if [[ -f "$TMP/cancelled" ]]; then CANCELED=1; break; fi
-    if (( rc == 0 )); then done_ok="$a"; break; fi
+    if [[ -f "$TMP/cancelled" ]]; then CANCELED=1; return 0; fi
+    if (( rc == 0 )); then done_ok="$a"; return 0; fi
     if grep -Eq "$AUTH_RE" "$log"; then DEAD[$a]=1; reason="session '$a' hết hạn/bị thu hồi, cần đăng nhập lại"; continue; fi
-    if (( rc == 124 || rc == 137 )); then reason="quá thời gian 45 phút"; break; fi
+    if (( rc == 124 || rc == 137 )); then reason="quá thời gian 45 phút"; return 0; fi
     if grep -Eq "$ACCESS_RE" "$log"; then reason="tài khoản '$a' không vào được nhóm/tin này"; continue; fi
     reason="$(lasterr "$log" || true)"; [[ -z "$reason" ]] && reason="tdl lỗi (mã $rc)"
-    break
+    return 0
   done
-  (( CANCELED )) && { sudo rm -rf "$d"; break; }
+  [[ -n "$reason" ]] || reason="không có session Telegram để tải link"
+  return 0
+}
 
-  if [[ -z "$done_ok" ]]; then
-    bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: ${reason}")
-    sudo rm -rf "$d"; continue
+# bot_get <file_id> <file_ra>: tải media chuyển tiếp qua Bot API (getFile, tối đa 20 MB). Chạy ngoài sandbox, chỉ tới api.telegram.org.
+# Token chỉ đi qua stdin của curl (--config -), không lên dòng lệnh, không in ra log.
+TG_API="https://api.telegram.org"
+if [[ "${TG_API_TEST:-}" =~ ^http://127\.0\.0\.1:[0-9]{2,5}$ ]]; then TG_API="$TG_API_TEST"; fi  # chỉ cho e2e cục bộ
+BOTAPI_MAX=$((20 * 1024 * 1024))
+bot_get() {
+  local fid="$1" out="$2" resp desc path
+  [[ -n "${TG_BOT_TOKEN:-}" ]] || { reason="thiếu TG_BOT_TOKEN"; return 1; }
+  resp="$(curl -sS --max-time 30 --retry 2 --retry-delay 2 --data-urlencode "file_id=${fid}" \
+    --config - <<<"url = \"${TG_API}/bot${TG_BOT_TOKEN}/getFile\"" 2>/dev/null || true)"
+  if ! jq -e '.ok == true' >/dev/null 2>&1 <<<"$resp"; then
+    desc="$(jq -r '.description // empty' 2>/dev/null <<<"$resp" | tr -d '[:cntrl:]' | cut -c1-120 || true)"
+    case "$desc" in
+      *"too big"*) reason="file lớn hơn 20 MB, bot không tải được qua chuyển tiếp – hãy gửi link tin gốc" ;;
+      "") reason="Bot API không trả lời (getFile)" ;;
+      *) reason="Bot API: $(redact "$desc")" ;;
+    esac
+    return 1
+  fi
+  path="$(jq -r '.result.file_path // empty' <<<"$resp")"
+  if [[ ! "$path" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}$ || "$path" == *..* ]]; then reason="Bot API trả đường dẫn file lạ"; return 1; fi
+  if ! curl -sS -f --max-time 900 --retry 3 --retry-delay 3 --max-filesize $((BOTAPI_MAX + 1048576)) -o "${out}.part" \
+      --config - <<<"url = \"${TG_API}/file/bot${TG_BOT_TOKEN}/${path}\"" 2>/dev/null; then
+    rm -f "${out}.part"; reason="tải file qua Bot API lỗi"; return 1
+  fi
+  [[ -s "${out}.part" && ! -L "${out}.part" ]] || { rm -f "${out}.part"; reason="file rỗng"; return 1; }
+  mv -f "${out}.part" "$out"
+}
+
+# "<dialog> <msg>" của link (để biết link đã nằm trong album vừa tải). Kênh riêng: c/<id>/…/<msg>; công khai: tên -> id học từ tên file.
+declare -A GOT=() UMAP=() COVER=()
+link_pair() {
+  local l="$1"
+  if [[ "$l" =~ ^https://t\.me/c/([0-9]+)/([0-9]+/)?([0-9]+)$ ]]; then printf '%s %s' "${BASH_REMATCH[1]}" "$((10#${BASH_REMATCH[3]}))"; return 0; fi
+  if [[ "$l" =~ ^https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]+/)?([0-9]+)$ ]]; then
+    local u="${BASH_REMATCH[1],,}"; [[ -n "${UMAP[$u]:-}" ]] && { printf '%s %s' "${UMAP[$u]}" "$((10#${BASH_REMATCH[3]}))"; return 0; }
+  fi
+  return 1
+}
+covered_by() { # in ra chỉ số link đã tải album chứa link này (nếu có)
+  local p d m; p="$(link_pair "$1")" || return 1
+  d="${p% *}"; m="${p#* }"
+  [[ -n "${GOT["$d $m"]:-}" ]] && { printf '%s' "${GOT["$d $m"]}"; return 0; }
+  [[ -n "${GOT["100$d $m"]:-}" ]] && { printf '%s' "${GOT["100$d $m"]}"; return 0; }
+  return 1
+}
+
+ok=0; bad=0; declare -A DEAD=(); declare -A IDS=(); declare -A LUP_OK=() LUP_BAD=(); FAILMSG=()
+total_files=0; CANCELED=0; SKIPPED=0
+for ((i=0; i<N; i++)); do
+  n=$((i+1))
+  if [[ -f "$TMP/cancelled" ]] || check_cancel; then CANCELED=1; break; fi
+  fid=""; fname=""; fsize=0
+  if (( i < NL )); then
+    link="${L[$i]}"; label="$link"
+  else
+    j=$((i - NL))
+    fid="$(jq -r ".[$j].f" <<<"$FILES")"; fname="$(jq -r ".[$j].n" <<<"$FILES")"
+    fsize="$(jq -r ".[$j].s // 0" <<<"$FILES")"; link="$(jq -r ".[$j].l // \"\"" <<<"$FILES")"
+    label="ảnh/video chuyển tiếp #$((j+1))"
   fi
 
-  # chuyển file đã tải sang thư mục của runner (chỉ file hoàn chỉnh, bỏ .tmp)
-  stage="$TMP/stage/l$n"; sudo rm -rf "$stage"; mkdir -p "$stage"
-  sudo find "$d" -type f ! -name '*.tmp' -exec mv -t "$stage" {} + 2>/dev/null || true
-  sudo chown -R "$(id -u):$(id -g)" "$stage"; sudo rm -rf "$d"
+  # link trỏ vào tin đã có trong album vừa tải ở link trước (cùng job) -> không tải trùng
+  if (( i < NL )) && [[ "$EXPAND" == true ]] && cov="$(covered_by "$link")"; then
+    COVER[$n]="$cov"; SKIPPED=$((SKIPPED+1)); ok=$((ok+1)); continue
+  fi
+
+  free_kb=$(sudo df --output=avail -k "$WORK" | tail -1)
+  if (( free_kb < 3*1024*1024 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${label}: máy chạy hết dung lượng"); continue; fi
+
+  d="$WORK/l$n"; done_ok=""; reason=""; via=""
+  stage="$TMP/stage/l$n"; rm -rf "$stage"; mkdir -p "$stage"
+  LINK_I=$n; CUR_NAME="${fname}"; CUR_PCT=0; PHASE=download; push
+  if [[ -n "$link" ]]; then
+    grp=false; (( i < NL )) && grp="$EXPAND"
+    if [[ -n "$fid" && ${#avail[@]} -eq 0 ]]; then reason="không có session"; else tdl_get "$link" "$n" "$grp"; fi
+    (( CANCELED )) && { sudo rm -rf "$d"; rm -rf "$stage"; break; }
+    if [[ -n "$done_ok" ]]; then
+      via=tdl
+      # chuyển file đã tải sang thư mục của runner (chỉ file hoàn chỉnh, bỏ .tmp)
+      sudo find "$d" -type f ! -name '*.tmp' -exec mv -t "$stage" {} + 2>/dev/null || true
+      sudo chown -R "$(id -u):$(id -g)" "$stage"
+    fi
+    sudo rm -rf "$d"
+  fi
+  # media chuyển tiếp: không có link gốc, hoặc tải bằng link lỗi -> Bot API (chỉ khi file <= 20 MB hoặc chưa rõ dung lượng)
+  if [[ -z "$via" && -n "$fid" ]]; then
+    if (( fsize > BOTAPI_MAX )); then
+      reason="${reason:+$reason; }file lớn hơn 20 MB, bot không tải được qua chuyển tiếp – hãy gửi link tin gốc"
+    else
+      prev="$reason"; reason=""
+      if bot_get "$fid" "$stage/$fname"; then via=bot; else reason="${prev:+$prev; }${reason}"; fi
+    fi
+  fi
+  if [[ -z "$via" ]]; then
+    bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${label}: ${reason:-lỗi không rõ}")
+    rm -rf "$stage"; continue
+  fi
+
   sanitize_names "$stage"
   nf=$(find "$stage" -type f | wc -l)
-  if (( nf == 0 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${link}: tin này không có media"); rm -rf "$stage"; continue; fi
+  if (( nf == 0 )); then bad=$((bad+1)); FAILS=$bad; FAILMSG+=("${label}: tin này không có media"); rm -rf "$stage"; continue; fi
   # tên file tdl: <DialogID>_<MessageID>_<tên>; ghi lại để biết các tin cùng album cũng đã được tải
-  IDS[$n]="$(find "$stage" -type f -printf '%f\n' | sed -nE 's/^-?([0-9]+)_([0-9]+)_.*/\1 \2/p' | sort -u || true)"
+  if [[ "$via" == tdl ]]; then
+    IDS[$n]="$(find "$stage" -type f -printf '%f\n' | sed -nE 's/^-?([0-9]+)_([0-9]+)_.*/\1 \2/p' | sort -u || true)"
+    while IFS=' ' read -r pd pm; do [[ -n "$pd" ]] && GOT["$pd $pm"]="$n"; done <<<"${IDS[$n]}"
+    if [[ "$link" =~ ^https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/ ]]; then
+      dl_ids="$(cut -d' ' -f1 <<<"${IDS[$n]}" | sort -u | grep -v '^$' || true)"
+      [[ -n "$dl_ids" && "$(wc -l <<<"$dl_ids")" == 1 ]] && UMAP[${BASH_REMATCH[1],,}]="$dl_ids"
+    fi
+  fi
   ok=$((ok+1)); total_files=$((total_files+nf)); FILES_DONE=$total_files
   push force
-  if (( n < N )); then sleep 3; fi
+  if (( n < N )) && [[ "$via" == tdl ]]; then sleep 3; fi
 done
 
 if (( CANCELED )); then
@@ -251,11 +350,16 @@ fi
 # ---------- ghi nhớ link -> thư mục (chỉ link đã upload đủ, không lỗi) ----------
 RELPATH="$(IFS=/; printf '%s' "${REL[*]}")"; RELPATH="$(nfc "$RELPATH")"
 : > "$TMP/items.jsonl"
+up_full() { (( ${LUP_OK[$1]:-0} > 0 && ${LUP_BAD[$1]:-0} == 0 )); }
 for ((i=0; i<N; i++)); do
-  n=$((i+1))
-  if (( ${LUP_OK[$n]:-0} > 0 && ${LUP_BAD[$n]:-0} == 0 )); then
+  n=$((i+1)); src="$n"; [[ -n "${COVER[$n]:-}" ]] && src="${COVER[$n]}"   # link nằm trong album của link trước
+  up_full "$src" || continue
+  if (( i < NL )); then
     jq -cn --arg link "${L[$i]}" --arg raw "${IDS[$n]:-}" \
       '{link:$link, pairs:($raw|split("\n")|map(select(length>0)|split(" ")|{d:.[0],m:(.[1]|tonumber)}))}' >> "$TMP/items.jsonl"
+  else
+    j=$((i - NL))
+    jq -c --arg raw "${IDS[$n]:-}" ".[$j] | {link:(.l // \"\"), fu:.u, pairs:(\$raw|split(\"\\n\")|map(select(length>0)|split(\" \")|{d:.[0],m:(.[1]|tonumber)}))}" <<<"$FILES" >> "$TMP/items.jsonl"
   fi
 done
 if [[ -s "$TMP/items.jsonl" ]]; then
@@ -269,6 +373,7 @@ summary="🏁 Job ${JOB_ID} xong
 📁 ${DEST_TXT} (${KIND})${FURL:+
 🔗 ${FURL}}
 ✅ ${up_ok}/${total_files} file · $(human "$bytes") (${img} ảnh, ${vid} video${othtxt})"
+if (( SKIPPED > 0 )); then summary+=$'\n'"⏭ ${SKIPPED} link đã nằm trong album của link trước, không tải trùng"; fi
 fails=$(( bad + up_bad ))
 if (( fails > 0 )); then summary+=$'\n'"⚠️ ${fails} lỗi:$(fails_text)"; fi
 st_final "$summary"

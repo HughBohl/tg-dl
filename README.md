@@ -93,6 +93,28 @@ Thu hồi bất cứ lúc nào: Telegram → Cài đặt → Thiết bị.
 Actions → tg-dl → Run workflow → mode `selftest` (không cần secret): build tdl, kiểm tra sandbox mạng, rồi chạy **E2E giả lập** (`test/e2e.sh`): tdl giả + Drive cục bộ, kiểm tra chia đơn lẻ/album, đánh số `N`, tên Unicode, NFD, đụng tên `_2`, dự phòng sub→main, thư mục tuỳ chọn, tin không có media, lỗi lạ. Worker có `worker/test.mjs` (`node worker/test.mjs`): kiểm tra chủ bot, nút Hủy, `/cd` một lần, nhóm link, chữ ký `/job-state` và `/job-report`, hỏi/nút ✅ Có ❌ Không (một lần, hết hạn, bấm đúp, nhiều link, khoảng link).
 E2E cũng chạy một Worker giả (`test/mock_worker.py`) để kiểm tra workflow báo đúng thư mục và ký HMAC đúng.
 
+## Album từ 1 link và chuyển tiếp nhiều ảnh/video (12/2026)
+
+### Link 1 ảnh trong album → cả album
+- Mỗi ảnh trong album Telegram là 1 tin riêng (ID liên tiếp, chung `grouped_id`). Workflow gọi `tdl dl --group`: tdl đọc lịch sử quanh tin đó (từ ID+10 về ID−9, tối đa 20 tin — album Telegram tối đa 10 mục) và lấy mọi tin cùng `grouped_id`. Giới hạn cứng trong tdl, không quét rộng hơn.
+- Trong cùng 1 job, link nào đã nằm trong album vừa tải của link trước thì **bỏ qua, không tải trùng** (vd gửi `…/100-119` cho 2 album 10 ảnh → chỉ tải mỗi album 1 lần). Với link `t.me/<tên>/…` bot học ID kênh từ tên file tdl để so.
+- Tắt: `/one <link…>` chỉ tải đúng tin trong link (`expand=false`). `abNN` vẫn áp dụng như cũ.
+- Hạn mức: **1 link = 1 lượt** dù album có 10 ảnh (như trước). Link bị bỏ vì trùng album vẫn đã tính lượt lúc xếp hàng.
+- Nhóm đăng 20 ảnh = 2 album (mỗi album tối đa 10): gửi link 1 ảnh của mỗi album trong **cùng 1 tin** (→ 1 thư mục album), hoặc khoảng `…/<đầu>-<cuối>`, hoặc chuyển tiếp (bên dưới).
+
+### Chuyển tiếp
+- Chọn nhiều ảnh/video (hoặc "Chọn tất cả") → Chuyển tiếp → bot. Mỗi tin đến là 1 update riêng; Worker gửi từng tin vào **Durable Object `FwdBatch`** (1 đối tượng cho mỗi chat, binding `FWD`). DO chạy tuần tự nên không đua ghi như KV; mỗi tin đặt lại alarm = `min(tin cuối + 4 giây, tin đầu + 25 giây)`. Khi alarm chạy, DO **xóa đợt trước rồi mới xử lý** → không bao giờ xử lý 2 lần (kể cả khi alarm chạy lại), Telegram gửi lặp cùng `message_id` chỉ lưu 1 lần.
+- Sau đó đi chung đường với link: 1 ảnh/video → `đơn lẻ`; nhiều → `album/<max+1>`; `abNN` → `album/NN` không hỏi; đã tải trước đây → câu hỏi album như link (nhớ theo `file_unique_id`); mục đang trong hàng chờ → báo, không xếp lại.
+- `abNN` cho đợt chuyển tiếp: gửi tin chỉ có `abNN` ngay trước/sau khi chuyển tiếp (trong khoảng 4 giây), hoặc ghi vào ô **bình luận** khi chuyển tiếp (Telegram gửi bình luận thành 1 tin riêng). Chú thích của tin gốc **bị bỏ qua** (là nội dung của nhóm, có thể chứa link/chữ lạ). Ảnh Đại Ca gửi thẳng (không chuyển tiếp) thì nhận `abNN` trong chú thích.
+- Cách lấy file:
+  1. Tin từ **kênh** (`forward_origin.type = channel`): dựng link gốc `t.me/<tên>/<id>` hoặc `t.me/c/<id>/<msg>` → tdl tải bản gốc (không giới hạn 20 MB, **không** `--group` vì Đại Ca đã tự chọn). Lỗi (tài khoản phụ không vào được kênh) → dự phòng Bot API nếu file ≤ 20 MB.
+  2. Tin từ **nhóm** / người / ẩn danh: Bot API không cho biết nhóm gốc và số tin, nên không dựng được link. Workflow tải bằng **Bot API `getFile`** (chạy ngoài sandbox, chỉ tới `api.telegram.org`, token chỉ qua stdin của curl). Giới hạn Telegram: **20 MB/file** — ảnh luôn đủ; video lớn hơn bị Worker loại ngay và báo "gửi link tin gốc".
+  - Phương án khác cho video > 20 MB từ nhóm (chưa làm, cần Đại Ca duyệt): bot gửi bản sao file sang chat của tài khoản phụ với bot rồi tdl tải từ đó; hoặc tự chạy Bot API server riêng (giới hạn 2 GB) — đều là thay đổi kết nối Telegram.
+- Tách nguồn: mỗi kênh 1 lượt riêng; mọi tin từ nhóm (không phân biệt được nhóm nào) là 1 nguồn; ảnh gửi thẳng là 1 nguồn. Tối đa `MAX_PER_MSG` (60) mục/đợt, phần dư báo bỏ. Tin không phải ảnh/video (chữ, PDF, sticker…) bị bỏ qua có ghi chú.
+- Hạn mức: **10 ảnh/video chuyển tiếp = 1 lượt** (làm tròn lên; tương đương 1 link album). 12 ảnh = 2 lượt.
+- Tên file: `fwd_<thứ tự>_<file_unique_id>.<đuôi>` (ASCII, Worker và `prepare.sh` đều kiểm tra). Workflow nhận thêm 2 input: `files` (JSON `[{f,u,s,n,l}]`) và `expand`.
+- Không đổi webhook: tin chuyển tiếp là update `message`, đã nằm trong `allowed_updates`. Lệnh `/one` chưa có trong menu lệnh của bot (đổi menu = gọi `/setup`/`setMyCommands`, cần duyệt) nhưng gõ tay vẫn dùng được.
+
 ## Link đã tải
 - Sau khi upload xong, workflow gọi `POST /job-report` của Worker (ký HMAC-SHA256 bằng `TG_BOT_TOKEN`, cùng cách với `/job-state`, không cần secret mới; mỗi job chỉ nhận 1 lần). Worker ghi vào KV `done:<c/id/msg | u/tên/msg>` = thư mục, loại, ngày — không hết hạn. Với link `t.me/c/...`, các tin cùng album (suy từ tên file tdl) cũng được ghi.
 - **Chỉ định album ngay trong tin:** thêm token `abNN` (NN = 1…99999, không phân biệt hoa thường, đứng riêng, cách link bằng dấu cách / xuống dòng / dấu phẩy), vd `https://t.me/c/123/15 ab42` → tải TẤT CẢ link trong tin vào `album/42` (chưa có thì tạo), không hỏi gì dù link đã tải trước đây (trùng tên file tự thêm `_2`). Hai `abNN` khác nhau trong 1 tin hoặc số ngoài 1…99999 → bot báo lỗi. `abNN` thắng `/cd`; dùng được với `/main`, `/sub`, `/force`; giới hạn ngày, 1 job/lần, chặn link đang xử lý vẫn áp dụng.

@@ -41,7 +41,7 @@ check_path() {
 }
 norm_path() { local p="$1"; p="${p#/}"; p="${p%/}"; while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done; printf '%s' "$p"; }
 
-ACCOUNT="auto"; FOLDER=""; OP=""; DPATH=""; LINKS="[]"; COUNT=0; GROUP="false"
+ACCOUNT="auto"; FOLDER=""; OP=""; DPATH=""; LINKS="[]"; COUNT=0; GROUP="false"; FILES="[]"; FCOUNT=0; EXPAND="true"
 
 if [[ "$MODE" == "download" ]]; then
   ACCOUNT="$(get account)"; [[ -z "$ACCOUNT" ]] && ACCOUNT=auto
@@ -49,7 +49,7 @@ if [[ "$MODE" == "download" ]]; then
   FOLDER="$(norm_path "$(get folder)")"; check_path "$FOLDER"
 
   RAW="$(jq -c '.links // empty' <<<"$SRC")"
-  if [[ -z "$RAW" || "$RAW" == '""' ]]; then die "không có link"; fi
+  if [[ -z "$RAW" || "$RAW" == '""' ]]; then RAW='[]'; fi
   if jq -e 'type=="string"' >/dev/null <<<"$RAW"; then
     s="$(jq -r . <<<"$RAW")"
     if jq -e 'type=="array"' >/dev/null 2>&1 <<<"$s"; then RAW="$s"; else RAW="$(jq -Rc 'split(" ")|map(select(length>0))' <<<"$s")"; fi
@@ -71,12 +71,32 @@ if [[ "$MODE" == "download" ]]; then
     done
   done < <(jq -r '.[]' <<<"$RAW")
   COUNT=${#out[@]}
-  (( COUNT > 0 )) || die "không có link"
-  (( COUNT <= MAX_LINKS )) || die "quá nhiều link ($COUNT > $MAX_LINKS)"
-  LINKS="$(printf '%s\n' "${out[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
+  if (( COUNT > 0 )); then
+    LINKS="$(printf '%s\n' "${out[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
+  fi
+
+  # Media chuyển tiếp (Worker gom): [{f:file_id, u:file_unique_id, s:size, n:tên file an toàn, l:link gốc hoặc ""}]
+  FRAW="$(jq -c '.files // empty' <<<"$SRC")"
+  if [[ -z "$FRAW" || "$FRAW" == '""' ]]; then FRAW='[]'; fi
+  if jq -e 'type=="string"' >/dev/null <<<"$FRAW"; then FRAW="$(jq -r . <<<"$FRAW")"; fi
+  jq -e --argjson max "$MAX_LINKS" '
+    type=="array" and length<=$max and all(.[]; type=="object"
+      and (.f|type=="string" and test("^[A-Za-z0-9_-]{20,255}$"))
+      and (.u|type=="string" and test("^[A-Za-z0-9_-]{4,64}$"))
+      and ((.s // 0)|type=="number" and . >= 0 and . < 100000000000 and floor == .)
+      and (.n|type=="string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$") and (contains("..")|not))
+      and ((.l // "")|type=="string" and (. == "" or test("^https://t\\.me/(c/[0-9]{5,20}|[A-Za-z][A-Za-z0-9_]{3,31})/[0-9]{1,10}$"))))
+    and ((map(.n)|unique|length) == length)' >/dev/null 2>&1 <<<"$FRAW" || die "files không hợp lệ"
+  FILES="$(jq -c 'map({f, u, s: (.s // 0), n, l: (.l // "")})' <<<"$FRAW")"
+  FCOUNT="$(jq 'length' <<<"$FILES")"
+
+  (( COUNT + FCOUNT > 0 )) || die "không có link"
+  (( COUNT + FCOUNT <= MAX_LINKS )) || die "quá nhiều mục ($(( COUNT + FCOUNT )) > $MAX_LINKS)"
+  # expand=true: link trỏ vào 1 tin trong album -> tdl --group tải cả album (quét ±10 tin). false: chỉ đúng tin đó (/one, chuyển tiếp)
+  EXPAND="$(get expand)"; case "$EXPAND" in ""|auto|true) EXPAND=true ;; false) ;; *) die "expand không hợp lệ" ;; esac
   # group=true: tin nhắn có nhiều link (hoặc khoảng) -> luôn là album. Mặc định: nhiều hơn 1 link sau khi mở rộng.
   G="$(get group)"; [[ "$G" == "auto" ]] && G=""
-  case "$G" in true|false) GROUP="$G" ;; "") (( COUNT > 1 )) && GROUP=true || GROUP=false ;; *) die "group không hợp lệ" ;; esac
+  case "$G" in true|false) GROUP="$G" ;; "") (( COUNT + FCOUNT > 1 )) && GROUP=true || GROUP=false ;; *) die "group không hợp lệ" ;; esac
 elif [[ "$MODE" == "drive" ]]; then
   OP="$(get op)"; case "$OP" in ls|mkdir) ;; *) die "op không hợp lệ" ;; esac
   DPATH="$(norm_path "$(get path)")"; check_path "$DPATH"
@@ -86,8 +106,10 @@ fi
 {
   echo "mode=$MODE"; echo "links=$LINKS"; echo "count=$COUNT"; echo "account=$ACCOUNT"
   echo "op=$OP"; echo "chat_id=$CHAT_ID"; echo "job_id=$JOB_ID"; echo "msg_id=$MSG_ID"; echo "group=$GROUP"
+  echo "expand=$EXPAND"; echo "fcount=$FCOUNT"
   d="EOF_$(openssl rand -hex 8)"
+  echo "files<<$d"; printf '%s\n' "$FILES"; echo "$d"
   echo "folder<<$d"; printf '%s\n' "$FOLDER"; echo "$d"
   echo "path<<$d"; printf '%s\n' "$DPATH"; echo "$d"
 } >> "$GITHUB_OUTPUT"
-echo "mode=$MODE count=$COUNT account=$ACCOUNT job=$JOB_ID"
+echo "mode=$MODE count=$COUNT files=$FCOUNT expand=$EXPAND account=$ACCOUNT job=$JOB_ID"
