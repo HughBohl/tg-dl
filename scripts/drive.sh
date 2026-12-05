@@ -5,6 +5,9 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "$SCRIPT_DIR/lib.sh"
+# shellcheck source=mask.sh
+source "$SCRIPT_DIR/mask.sh"
+mask_job_env
 TMP="${RUNNER_TEMP:-/tmp}/tgdl"; mkdir -p "$TMP"; chmod 700 "$TMP"
 TG() { bash "$SCRIPT_DIR/tg.sh" "$1" || true; }
 RC="$TMP/rclone.conf"

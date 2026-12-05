@@ -7,13 +7,38 @@ MAX_RANGE=50          # tối đa 50 tin trong một khoảng a-b
 
 die() { echo "::error::$*"; exit 1; }
 
-if [[ "${EVENT_NAME}" == "repository_dispatch" ]]; then
-  SRC="${PAYLOAD}"
-  MODE="${EVENT_ACTION}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=mask.sh
+source "$SCRIPT_DIR/mask.sh"
+
+EXPORT_ENV=0
+[[ "${1:-}" == "--export-env" ]] && EXPORT_ENV=1
+
+# Tests truyền INPUTS/PAYLOAD. Trên Actions đọc $GITHUB_EVENT_PATH — không đưa
+# payload vào khối env của workflow (GitHub in khối đó ra log).
+EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
+if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+  if [[ -n "${PAYLOAD:-}" ]]; then
+    SRC="${PAYLOAD}"
+  else
+    [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]] || die "không đọc được event"
+    SRC="$(jq -c '.client_payload // {}' "$GITHUB_EVENT_PATH")"
+  fi
+  MODE="${EVENT_ACTION:-}"
+  if [[ -z "$MODE" && -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]]; then
+    MODE="$(jq -r '.action // empty' "$GITHUB_EVENT_PATH")"
+  fi
 else
-  SRC="${INPUTS}"
+  if [[ -n "${INPUTS:-}" ]]; then
+    SRC="${INPUTS}"
+  else
+    [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]] || die "không đọc được event"
+    SRC="$(jq -c '.inputs // {}' "$GITHUB_EVENT_PATH")"
+  fi
   MODE="$(jq -r '.mode // "selftest"' <<<"$SRC")"
 fi
+
+mask_prepare_src "$SRC"
 
 get() { jq -r --arg k "$1" '.[$k] // "" | if type=="string" then . else tojson end' <<<"$SRC"; }
 
@@ -60,9 +85,9 @@ if [[ "$MODE" == "download" ]]; then
   declare -A seen=(); out=()
   while IFS= read -r l; do
     l="${l%%\?*}"; l="${l/http:\/\//https://}"; l="${l/https:\/\/telegram.me\//https://t.me/}"
-    [[ "$l" =~ $RE ]] || die "link không hợp lệ: ${l:0:80}"
+    [[ "$l" =~ $RE ]] || die "link không hợp lệ"
     base="${l%/*}"; a="${BASH_REMATCH[4]}"; b="${BASH_REMATCH[6]:-$a}"
-    (( b >= a )) || die "khoảng ngược: $a-$b"
+    (( b >= a )) || die "khoảng ngược"
     (( b - a + 1 <= MAX_RANGE )) || die "khoảng quá lớn (tối đa $MAX_RANGE)"
     for ((i=a; i<=b; i++)); do
       u="$base/$i"
@@ -103,6 +128,14 @@ elif [[ "$MODE" == "drive" ]]; then
   [[ "$OP" != "mkdir" || -n "$DPATH" ]] || die "mkdir cần tên thư mục"
 fi
 
+_gh_mask "$CHAT_ID"
+_gh_mask "$FOLDER"
+_gh_mask "$DPATH"
+_gh_mask "$MSG_ID"
+mask_parsed_links "$LINKS"
+mask_files_json "$FILES"
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
 {
   echo "mode=$MODE"; echo "links=$LINKS"; echo "count=$COUNT"; echo "account=$ACCOUNT"
   echo "op=$OP"; echo "chat_id=$CHAT_ID"; echo "job_id=$JOB_ID"; echo "msg_id=$MSG_ID"; echo "group=$GROUP"
@@ -112,4 +145,26 @@ fi
   echo "folder<<$d"; printf '%s\n' "$FOLDER"; echo "$d"
   echo "path<<$d"; printf '%s\n' "$DPATH"; echo "$d"
 } >> "$GITHUB_OUTPUT"
+fi
+
+if [[ "$EXPORT_ENV" -eq 1 && -n "${GITHUB_ENV:-}" ]]; then
+  d="EOF_$(openssl rand -hex 8)"
+  {
+    echo "MODE=$MODE"
+    echo "ACCOUNT=$ACCOUNT"
+    echo "OP=$OP"
+    echo "GROUP=$GROUP"
+    echo "EXPAND=$EXPAND"
+    echo "COUNT=$COUNT"
+    echo "FCOUNT=$FCOUNT"
+    echo "JOB_ID=$JOB_ID"
+    echo "CHAT_ID=$CHAT_ID"
+    echo "MSG_ID=$MSG_ID"
+    echo "LINKS<<$d"; printf '%s\n' "$LINKS"; echo "$d"
+    echo "FILES<<$d"; printf '%s\n' "$FILES"; echo "$d"
+    echo "FOLDER<<$d"; printf '%s\n' "$FOLDER"; echo "$d"
+    echo "DPATH<<$d"; printf '%s\n' "$DPATH"; echo "$d"
+  } >> "$GITHUB_ENV"
+fi
+
 echo "mode=$MODE count=$COUNT files=$FCOUNT expand=$EXPAND account=$ACCOUNT job=$JOB_ID"

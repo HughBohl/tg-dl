@@ -81,17 +81,11 @@ jobs:
       contents: read
     outputs:
       mode: ${{ steps.p.outputs.mode }}
-      links: ${{ steps.p.outputs.links }}
       count: ${{ steps.p.outputs.count }}
       account: ${{ steps.p.outputs.account }}
-      folder: ${{ steps.p.outputs.folder }}
       op: ${{ steps.p.outputs.op }}
-      path: ${{ steps.p.outputs.path }}
-      chat_id: ${{ steps.p.outputs.chat_id }}
       job_id: ${{ steps.p.outputs.job_id }}
-      msg_id: ${{ steps.p.outputs.msg_id }}
       group: ${{ steps.p.outputs.group }}
-      files: ${{ steps.p.outputs.files }}
       expand: ${{ steps.p.outputs.expand }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,11 +93,6 @@ jobs:
           persist-credentials: false
       - id: p
         name: Parse + validate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
-          INPUTS: ${{ toJSON(inputs) }}
         run: bash scripts/prepare.sh
 
   build:
@@ -185,15 +174,14 @@ jobs:
     permissions:
       contents: read
     env:
-      CHAT_ID: ${{ needs.prepare.outputs.chat_id }}
-      JOB_ID: ${{ needs.prepare.outputs.job_id }}
-      MSG_ID: ${{ needs.prepare.outputs.msg_id }}
       OWNER_ID: ${{ secrets.OWNER_ID }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Che chat id, link và tên file trong log
+        run: bash scripts/prepare.sh --export-env
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tdl-bin
@@ -207,12 +195,6 @@ jobs:
       - name: Tải và upload
         timeout-minutes: 170
         env:
-          LINKS: ${{ needs.prepare.outputs.links }}
-          ACCOUNT: ${{ needs.prepare.outputs.account }}
-          FOLDER: ${{ needs.prepare.outputs.folder }}
-          GROUP: ${{ needs.prepare.outputs.group }}
-          FILES: ${{ needs.prepare.outputs.files }}
-          EXPAND: ${{ needs.prepare.outputs.expand }}
           DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'Tlg' }}
           WORKER_URL: ${{ vars.WORKER_URL || 'https://tg-dl.huyvugc.workers.dev' }}
           DL_DELAY: ${{ vars.DL_DELAY || '3s' }}
@@ -246,20 +228,18 @@ jobs:
     permissions:
       contents: read
     env:
-      CHAT_ID: ${{ needs.prepare.outputs.chat_id }}
-      JOB_ID: ${{ needs.prepare.outputs.job_id }}
       OWNER_ID: ${{ secrets.OWNER_ID }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Che chat id và đường dẫn trong log
+        run: bash scripts/prepare.sh --export-env
       - run: bash scripts/install_rclone.sh
       - name: Drive op
         timeout-minutes: 8
         env:
-          OP: ${{ needs.prepare.outputs.op }}
-          DPATH: ${{ needs.prepare.outputs.path }}
           DRIVE_ROOT: ${{ vars.DRIVE_ROOT || 'Tlg' }}
           CONF_RCLONE: ${{ secrets.RCLONE_CONF }}
         run: bash scripts/drive.sh

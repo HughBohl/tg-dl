@@ -7,8 +7,12 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "$SCRIPT_DIR/lib.sh"
+# shellcheck source=mask.sh
+source "$SCRIPT_DIR/mask.sh"
 # shellcheck source=status.sh
 source "$SCRIPT_DIR/status.sh"
+
+mask_job_env
 
 U=tdlrun
 WORK=/home/$U/work
@@ -145,11 +149,9 @@ tdl_get() {
     rc=$?
     set -e
     kill "$mon" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
-    # Mẫu định dạng tiến độ của tdl (đã che tên file) để kiểm tra bộ đọc % khi cần.
-    echo "::group::tdl mục ${n} (${a}) rc=${rc}: mẫu log tiến độ"
-    tail -c 1500 "$log" | tr '\r' '\n' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -4 \
-      | sed -E 's/^.*[[:space:]]([0-9]{1,3}(\.[0-9])?%.*)$/<tên file> \1/' | cut -c1-160 || true
-    echo "::endgroup::"
+    # Không in log tdl (có tên file / id tin). Chỉ in mã thoát và % cuối nếu có.
+    pct="$(tdl_pct "$log")"
+    echo "tdl mục ${n} tài khoản=${a} rc=${rc}${pct:+ pct=${pct}}"
     if [[ -f "$TMP/cancelled" ]]; then CANCELED=1; return 0; fi
     if (( rc == 0 )); then done_ok="$a"; return 0; fi
     if grep -Eq "$AUTH_RE" "$log"; then DEAD[$a]=1; reason="session '$a' hết hạn/bị thu hồi, cần đăng nhập lại"; continue; fi

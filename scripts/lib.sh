@@ -143,7 +143,7 @@ report_job() {
 redact() {
   local s="${1:-}"
   [[ -n "${TG_BOT_TOKEN:-}" && ${#TG_BOT_TOKEN} -ge 8 ]] && s="${s//"$TG_BOT_TOKEN"/***}"
-  printf '%s' "$s" | sed -E 's/bot[0-9]{5,}:[A-Za-z0-9_-]{20,}/bot***/g; s/(github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/***/g; s/ya29\.[A-Za-z0-9._-]{10,}/***/g; s#1//[A-Za-z0-9._-]{20,}#***#g'
+  printf '%s' "$s" | sed -E 's#https?://(t\.me|telegram\.me)/[^[:space:]]+#<t.me>#g; s/bot[0-9]{5,}:[A-Za-z0-9_-]{20,}/bot***/g; s/(github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/***/g; s/ya29\.[A-Za-z0-9._-]{10,}/***/g; s#1//[A-Za-z0-9._-]{20,}#***#g'
 }
 
 # rclone_safe: chỉ cho các lệnh đọc/tạo/chép. Không bao giờ xóa/di chuyển/đồng bộ trên Drive, kể cả khi code sau này viết nhầm.
@@ -155,7 +155,7 @@ rclone_safe() {
         echo "::error::rclone_safe: chặn lệnh nguy hiểm '$a'" >&2; return 97 ;;
     esac
   done
-  rclone "$@" --max-delete 0
+  rclone "$@" --max-delete 0 --stats 0 --log-level ERROR
 }
 
 # mask_rclone_conf <file>: báo GitHub che access_token / refresh_token / client_secret trong log
@@ -190,6 +190,7 @@ import os, sys, unicodedata
 d = sys.argv[1]
 BIDI = {chr(c) for c in (0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069)}
 names = sorted(os.listdir(d))
+nren = 0
 taken = {n.lower() for n in names}
 for n in names:
     p = os.path.join(d, n)
@@ -220,6 +221,8 @@ for n in names:
         i += 1
     taken.add(s.lower())
     os.rename(p, os.path.join(d, s))
-    print(f"đổi tên file không an toàn -> {s[:60]!r}")
+    nren += 1
+if nren:
+    print(f"đã đổi tên {nren} file không an toàn")
 PY
 }
