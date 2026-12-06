@@ -1,81 +1,87 @@
 # tg-dl
 
-Bot Telegram của mình: gửi link tin `t.me/c/...` (hoặc chuyển tiếp ảnh/video), bot nhờ GitHub Actions tải bằng [tdl](https://github.com/iyear/tdl) v0.20.4 rồi đưa lên Google Drive bằng rclone. Chỉ lấy media, không lưu chú thích hay chữ.
+My Telegram bot: send a `t.me/c/...` message link (or forward photos/videos), and it has GitHub Actions download the media with [tdl](https://github.com/iyear/tdl) v0.20.4, then upload to Google Drive with rclone. Media only — no captions or text.
 
-Luồng: Telegram → Cloudflare Worker (chỉ trả lời ID trong `OWNER_ID`) → `workflow_dispatch` trên repo này → job tải trong sandbox → Drive. PAT chỉ cần quyền Actions trên đúng repo này.
+Bot replies are in Vietnamese.
 
-## Thư mục trên Drive
+Flow: Telegram → Cloudflare Worker (only answers IDs in `OWNER_ID`) → `workflow_dispatch` on this repo → download job in the sandbox → Drive. The PAT only needs Actions permission on this repo.
 
-Gốc mặc định: `MyDrive/Tlg` (đổi bằng biến `DRIVE_ROOT`). Có hai thư mục con: `đơn lẻ` và `album`.
+## Drive folders
 
-- Một link mà tin đó chỉ có 1 ảnh/video → `Tlg/đơn lẻ/`
-- Một link mà tin đó là album nhiều file → `Tlg/album/<N>` (N = số lớn nhất hiện có + 1)
-- Nhiều link trong cùng một tin, hoặc khoảng `.../1521-1530` → cũng gom vào một `album/<N>`
-- Tin không có media → báo rồi thôi, không tạo thư mục
+Default root: `MyDrive/Tlg` (change with the `DRIVE_ROOT` variable). Two subfolders: `đơn lẻ` and `album`.
 
-Trùng tên file thì thêm `_2`, `_3`, không ghi đè. Muốn chỉ định thư mục cho lần tải kế tiếp: `/cd album/17`. `/auto` trở về chế độ tự động. `/folder` xem đang ở chế độ nào.
+- A link to a message with a single photo/video → `Tlg/đơn lẻ/`
+- A link to a multi-file album → `Tlg/album/<N>` (N = current max number + 1)
+- Several links in one message, or a range like `.../1521-1530` → also go into one `album/<N>`
+- A message with no media → the bot reports it and stops; no folder is created
 
-## Lệnh thường dùng
+If a file name already exists, it gets a `_2`, `_3` suffix — nothing is overwritten. To pin a folder for the next download: `/cd album/17`. `/auto` switches back to automatic routing. `/folder` shows the current mode.
 
-Gửi link (nhiều link thì cách nhau bằng dấu cách, xuống dòng, hoặc dấu phẩy). Có thể ghi `ab42` trong tin để nhét hết vào `album/42`.
+## Commands
 
-`/search <link>` · `/one <link>` (chỉ đúng tin đó, không kéo cả album) · `/force <link>` · `/cd <path>` · `/auto` · `/folder` · `/mkdir <tên>` · `/ls [path]` · `/status` · `/cancel` · `/help` · `/main` / `/sub` (chọn session tdl)
+Send links (separate multiple ones with spaces, newlines, or commas). You can put `ab42` in the message to force everything into `album/42`.
 
-Khi gửi link, bot sửa một tin trạng thái (có nút Hủy). Bấm Hủy thì hủy job GitHub, xóa file đã tải, không upload dở. Người ngoài `OWNER_ID` bấm nút thì bot bỏ qua.
+`/search <link>` · `/one <link>` (that message only, don't pull the whole album) · `/force <link>` · `/cd <path>` · `/auto` · `/folder` · `/mkdir <name>` · `/ls [path]` · `/status` · `/cancel` · `/help` · `/main` / `/sub` (pick which tdl session to use)
 
-Hạn mức: 100 lượt/ngày (giờ UTC+7). Còn dưới 100 thì cho hết đợt đang gửi rồi khóa. 1 link = 1 lượt; 10 ảnh/video chuyển tiếp = 1 lượt (làm tròn lên). `/ls` và `/mkdir` tối đa 40 lần/ngày.
+While a download is running, the bot edits one status message (with a Hủy button). Press Hủy to cancel the GitHub job, delete already-downloaded files, and skip a partial upload. Presses from anyone outside `OWNER_ID` are ignored.
 
-## Chuyển tiếp ảnh/video
+Quota: 100 uses/day (UTC+7). If a batch would go over 100, the bot still finishes that batch, then locks. 1 link = 1 use; 10 forwarded photos/videos = 1 use (rounded up). `/ls` and `/mkdir` are capped at 40 uses/day.
 
-Chọn ảnh/video trên Telegram, chuyển tiếp vào bot. Worker gom các tin đến trong vài giây rồi hỏi lưu vào album có sẵn, album mới, hoặc đơn lẻ (khi chỉ 1 file). Video từ nhóm/người dùng đi qua Bot API nên bị giới hạn 20 MB — lớn hơn thì gửi link tin gốc. File từ kênh thì tdl tải bản gốc, không dính trần 20 MB.
+## Forwarding photos/videos
 
-## Cài đặt
+Select photos/videos in Telegram and forward them to the bot. The Worker batches messages that arrive within a few seconds, then asks whether to save into an existing album, a new album, or `đơn lẻ` (when there is only one file). Videos from groups or users go through the Bot API, so they hit the 20 MB limit — for anything larger, send the original message link. Files from channels are downloaded by tdl at full size and are not subject to that 20 MB cap.
+
+## Setup
 
 ### 1. Bot
 
-BotFather → `/newbot` → lấy token. Lấy user ID (ví dụ qua @userinfobot), ghi vào `OWNER_ID` dạng `111,222` nếu dùng nhiều tài khoản.
+BotFather → `/newbot` → copy the token. Get your Telegram user ID and put it in `OWNER_ID`. Multiple accounts: `111,222`.
 
-### 2. Secret trên Cloudflare Worker (`tg-dl` → Settings → Variables and Secrets)
+### 2. Cloudflare Worker secrets (`tg-dl` → Settings → Variables and Secrets)
 
-- `TG_BOT_TOKEN` — token bot
-- `OWNER_ID` — user ID, cách nhau bởi dấu phẩy
-- `GH_PAT` — fine-grained PAT, chỉ repo này, quyền Actions: Read and write
+- `TG_BOT_TOKEN` — bot token
+- `OWNER_ID` — user IDs, comma-separated
+- `GH_PAT` — fine-grained PAT, this repo only, Actions: Read and write
 
-### 3. Secret trên repo GitHub (Settings → Secrets and variables → Actions)
+### 3. GitHub repo secrets (Settings → Secrets and variables → Actions)
 
-Cùng `OWNER_ID` và `TG_BOT_TOKEN`. Sau khi login tdl và rclone thì thêm:
+Same `OWNER_ID` and `TG_BOT_TOKEN`. After logging in tdl and rclone, also set:
 
-- `TDL_SESSION_SUB` (bắt buộc) và `TDL_SESSION_MAIN` (tuỳ chọn)
-- `RCLONE_CONF` — toàn bộ file rclone.conf
+- `TDL_SESSION_SUB` (required) and `TDL_SESSION_MAIN` (optional)
+- `RCLONE_CONF` — the full rclone.conf file
 
-Biến tuỳ chọn: `DRIVE_ROOT` (mặc định `Tlg`; đặt `.` nếu rclone đã trỏ `root_folder_id` vào đúng thư mục đó), `DL_DELAY` (`3s`), `WORKER_URL` (mặc định `https://tg-dl.huyvugc.workers.dev`).
+Optional variables: `DRIVE_ROOT` (default `Tlg`; set to `.` if rclone already points `root_folder_id` at that folder), `DL_DELAY` (`3s`), `WORKER_URL` (your Worker origin; the workflow uses it for callbacks).
 
 ### 4. Webhook
 
-Mở một lần: `https://tg-dl.huyvugc.workers.dev/setup`. Rồi từ tài khoản trong `OWNER_ID`, nhắn `/start` hoặc `/help`.
+Open `https://<your-worker>/setup` once. Then, from an account in `OWNER_ID`, send `/start` or `/help`.
 
-### 5. Session tdl
+### 5. tdl session
 
-Trên máy tin cậy, dùng đúng tdl v0.20.4 (build từ SHA ghi trong workflow):
+On a machine you trust, use tdl v0.20.4 exactly (build from the SHA in the workflow):
 
 ```sh
 tdl login -T code --storage type=file,path=sess_sub.json
-base64 -w0 sess_sub.json   # dán vào secret TDL_SESSION_SUB
+base64 -w0 sess_sub.json   # paste into the TDL_SESSION_SUB secret
 shred -u sess_sub.json
 ```
 
-Thu hồi ở Telegram → Cài đặt → Thiết bị.
+Revoke sessions at Telegram → Settings → Devices.
 
 ### 6. rclone / Google Drive
 
-`rclone config` → remote tên `gdrive`, loại `drive`. Đừng dùng scope `drive.file` (bot sẽ không thấy album đã có, số album bị đếm lại từ 1). Dùng scope `drive`, nên thu hẹp bằng `root_folder_id` của thư mục `Tlg`. Dán cả `rclone.conf` vào secret `RCLONE_CONF`.
+`rclone config` → remote name `gdrive`, type `drive`. Do not use scope `drive.file` (the bot won't see existing albums, and numbering will restart at 1). Use scope `drive`, and ideally narrow it with the `root_folder_id` of the `Tlg` folder. Paste the whole `rclone.conf` into the `RCLONE_CONF` secret.
 
-## Thử không cần secret
+## Test without secrets
 
-Actions → Run workflow → mode `selftest`: build tdl, kiểm tra sandbox, chạy `test/e2e.sh` (tdl giả + Drive cục bộ). Worker: `node worker/test.mjs`.
+Actions → Run workflow → mode `selftest`: builds tdl, checks the sandbox, runs `test/e2e.sh` (fake tdl + a local Drive). Worker: `node worker/test.mjs`.
 
-## Bảo mật (ngắn)
+## Security (short)
 
-Secret không nằm trong code; job có secret chỉ chạy trên nhánh `main`. Worker chỉ nghe chat riêng của `OWNER_ID`. Log GitHub được `::add-mask::` cho token rclone, chat id, link Telegram và tên file; script cũng che `TG_BOT_TOKEN` trước khi in. rclone bị chặn các lệnh xoá/move/sync; upload `--immutable`. tdl chạy user Linux riêng, mạng chỉ ra IP Telegram.
+Secrets are not in the repo; jobs that need secrets only run on `main`. The Worker only listens to private chats from `OWNER_ID`. GitHub logs `::add-mask::` rclone tokens, chat ids, Telegram links, and file names; the scripts also redact `TG_BOT_TOKEN` before printing. rclone is blocked from delete/move/sync; uploads use `--immutable`. tdl runs as its own Linux user, and outbound network is limited to Telegram IPs.
 
-tdl là AGPL-3.0, repo này chỉ gọi nó như một công cụ, không kèm source tdl.
+tdl is AGPL-3.0. This repo only invokes it as a tool and does not vendor tdl's source.
+
+---
+
+Bot trả lời bằng tiếng Việt. Thư mục Drive (`đơn lẻ`, `album`) và các lệnh giữ nguyên. README được viết lại bằng tiếng Anh cho dễ đọc; cách dùng không đổi.
